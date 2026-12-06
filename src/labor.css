@@ -1,0 +1,242 @@
+.planner-row {
+  display: flex;
+  gap: 12px;
+  align-items: flex-start;
+  margin: 14px 0 18px;
+}
+
+.planner-row .labor-panel {
+  flex: 1 1 0;
+  min-width: 0;
+  margin: 0;
+}
+
+.labor-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin: 14px 0 18px;
+}
+
+.labor-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 18px;
+}
+
+.labor-head h3 {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0 0 4px;
+  font-size: 15px;
+}
+
+.labor-head p {
+  margin: 0;
+  max-width: 70ch;
+}
+
+.labor-badge {
+  border: 1px solid var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-radius: 999px;
+  padding: 2px 9px;
+  font-size: 10px;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  font-weight: 500;
+}
+
+.labor-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  border-top: 1px solid var(--line);
+  padding-top: 14px;
+}
+
+.labor-days {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.labor-day {
+  position: relative;
+  display: inline-flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 1px;
+  padding: 7px 12px;
+  border: 1px solid var(--line);
+  background: #fff;
+  color: var(--ink);
+  font: inherit;
+  cursor: pointer;
+  min-width: 66px;
+}
+
+.labor-day span {
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.07em;
+  color: var(--ink-soft);
+}
+
+.labor-day em {
+  font-style: normal;
+  font-size: 12px;
+}
+
+.labor-day:hover {
+  border-color: var(--ink);
+}
+
+.labor-day.active {
+  border-color: var(--ink);
+  background: var(--ink);
+  color: #fff;
+}
+
+.labor-day.active span {
+  color: rgba(255, 255, 255, 0.7);
+}
+
+.labor-day-dot {
+  position: absolute;
+  top: 6px;
+  right: 7px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+
+.labor-controls {
+  display: flex;
+  align-items: flex-end;
+  flex-wrap: wrap;
+  gap: 16px;
+}
+
+.labor-controls p {
+  margin: 0 0 2px;
+  max-width: 52ch;
+}
+
+.labor-shifts {
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid var(--line);
+}
+
+.labor-shift {
+  display: grid;
+  grid-template-columns: minmax(180px, 1.4fr) 120px 130px minmax(150px, 1fr);
+  align-items: center;
+  gap: 12px;
+  padding: 9px 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.labor-shift:last-child {
+  border-bottom: 0;
+}
+
+.labor-shift.on {
+  background: #fafafa;
+}
+
+.labor-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  min-width: 0;
+}
+
+.labor-check input {
+  accent-color: var(--ink);
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+}
+
+.labor-name {
+  font-size: 13px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.labor-chip {
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  padding: 0 7px;
+  font-size: 9px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--ink-soft);
+  flex-shrink: 0;
+}
+
+.labor-window {
+  font-size: 12px;
+  color: var(--ink-soft);
+  font-variant-numeric: tabular-nums;
+}
+
+.labor-side {
+  font: inherit;
+  font-size: 12px;
+  padding: 4px 6px;
+  border: 1px solid var(--line);
+  background: #fff;
+  color: var(--ink);
+}
+
+.labor-new {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.labor-new em {
+  font-style: normal;
+  color: var(--accent);
+  margin-left: 4px;
+}
+
+.labor-new-empty {
+  color: var(--ink-faint);
+}
+
+.labor-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.labor-notice {
+  font-size: 12px;
+  color: var(--ink-soft);
+}
+
+@media (max-width: 720px) {
+  .labor-shift {
+    grid-template-columns: 1fr auto;
+    row-gap: 6px;
+  }
+
+  .labor-window {
+    grid-column: 2;
+    text-align: right;
+  }
+
+  .labor-side {
+    grid-column: 1;
+  }
+}

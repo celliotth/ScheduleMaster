@@ -1,0 +1,129 @@
+.app-boot {
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  background: var(--bg);
+  color: var(--ink-soft);
+  font-size: 14px;
+}
+
+.app-boot-mark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  border-radius: 12px;
+  background: var(--teal);
+  color: #fff;
+  font-family: var(--serif);
+  font-size: 17px;
+}
+
+.sync-banner {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--amber-line);
+  background: var(--amber-bg);
+  color: #6f5310;
+  font-size: 13px;
+}
+
+.sync-banner .btn {
+  margin-left: auto;
+}
+
+.sync-banner-close {
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font-size: 20px;
+  line-height: 1;
+  cursor: pointer;
+  padding: 2px 6px;
+}
+
+.topactions {
+  flex-wrap: wrap;
+}
+
+.signout-btn {
+  color: var(--ink-soft);
+}
+
+.print-qr-row {
+  display: none;
+}
+
+.print-qr-card {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: 10px;
+  background: #fff;
+  break-inside: avoid;
+}
+
+.print-qr-card svg {
+  display: block;
+  width: 84px;
+  height: 84px;
+  flex: none;
+}
+
+.print-qr-copy {
+  display: grid;
+  gap: 2px;
+  font-size: 10px;
+  line-height: 1.35;
+  color: var(--ink-soft);
+}
+
+.print-qr-copy strong {
+  font-size: 12px;
+  color: var(--ink);
+}
+
+.print-qr-copy .print-qr-title {
+  font-size: 8.5px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--teal);
+}
+
+@media print {
+  .print-qr-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 14px;
+    margin: 10px 0 4px;
+  }
+
+  .print-qr-card {
+    border-color: #bbb;
+    padding: 8px 10px;
+  }
+
+  .print-qr-card svg {
+    width: 78px;
+    height: 78px;
+  }
+}
+
+@media (max-width: 720px) {
+  .sync-banner {
+    flex-wrap: wrap;
+  }
+
+  .sync-banner .btn {
+    margin-left: 0;
+  }
+}
