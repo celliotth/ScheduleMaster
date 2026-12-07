@@ -18,6 +18,7 @@ import { normaliseState } from './lib/rules';
 import { buildPresetShifts } from './lib/presets';
 import { datesBetween, startOfWeek, toMin, toTime } from './lib/time';
 import { api, ApiError } from './lib/api';
+import { carryHotelStatus, reopenHotels, setHotelStatus } from './lib/publish';
 
 export function newPlan(state: AppState, weekStart: string): Plan {
   const previousWeekStart = addDays(weekStart, -7);
@@ -36,7 +37,8 @@ export interface ScheduleActions {
   regenerate(weekStart: string): void;
   fillGaps(weekStart: string): void;
   autoFillGroup(weekStart: string, roles: RoleId[]): void;
-  publish(weekStart: string): void;
+  /** Publish every hotel, or only the hotels listed. */
+  publish(weekStart: string, locationIds?: string[]): void;
   addAssignment(weekStart: string, assignment: Omit<Assignment, 'id'>): void;
   removeAssignment(weekStart: string, assignmentId: string): void;
   updateAssignment(
@@ -213,13 +215,17 @@ export function useSchedule() {
             ...s,
             plans: {
               ...s.plans,
-              [weekStart]: {
-                weekStart,
-                status: 'review',
-                assignments: generateSchedule(s, weekStart, previous),
-                generatedAt: new Date().toISOString(),
-                overrides: previous?.overrides,
-              },
+              [weekStart]: carryHotelStatus(
+                previous,
+                {
+                  weekStart,
+                  status: 'review',
+                  assignments: generateSchedule(s, weekStart, previous),
+                  generatedAt: new Date().toISOString(),
+                  overrides: previous?.overrides,
+                },
+                s.locations,
+              ),
             },
           };
         });
@@ -232,13 +238,17 @@ export function useSchedule() {
             ...s,
             plans: {
               ...s.plans,
-              [weekStart]: {
-                weekStart,
-                status: 'review',
-                assignments: generateSchedule(s, weekStart, previous, { keepAll: true, allowExtend: false }),
-                generatedAt: new Date().toISOString(),
-                overrides: previous?.overrides,
-              },
+              [weekStart]: carryHotelStatus(
+                previous,
+                {
+                  weekStart,
+                  status: 'review',
+                  assignments: generateSchedule(s, weekStart, previous, { keepAll: true, allowExtend: false }),
+                  generatedAt: new Date().toISOString(),
+                  overrides: previous?.overrides,
+                },
+                s.locations,
+              ),
             },
           };
         });
@@ -251,31 +261,38 @@ export function useSchedule() {
             ...s,
             plans: {
               ...s.plans,
-              [weekStart]: {
-                weekStart,
-                status: 'review',
-                assignments: generateSchedule(s, weekStart, previous, { roles }),
-                generatedAt: new Date().toISOString(),
-                overrides: previous?.overrides,
-              },
+              [weekStart]: carryHotelStatus(
+                previous,
+                {
+                  weekStart,
+                  status: 'review',
+                  assignments: generateSchedule(s, weekStart, previous, { roles }),
+                  generatedAt: new Date().toISOString(),
+                  overrides: previous?.overrides,
+                },
+                s.locations,
+              ),
             },
           };
         });
       },
 
-      publish(weekStart) {
+      publish(weekStart, locationIds) {
         setState((s) => {
           const plan = s.plans[weekStart];
           if (!plan) return s;
+          // No list means every hotel; otherwise only the hotels chosen go out.
+          const targets = new Set(locationIds?.length ? locationIds : s.locations.map((l) => l.id));
+          const assignments = plan.assignments.map((a) =>
+            targets.has(a.locationId) ? { ...a, source: 'published' as const } : a,
+          );
           return {
             ...s,
             plans: {
               ...s.plans,
               [weekStart]: {
-                ...plan,
-                status: 'published',
-                assignments: plan.assignments.map((a) => ({ ...a, source: 'published' as const })),
-                publishedAt: new Date().toISOString(),
+                ...setHotelStatus(plan, [...targets], 'published', s.locations),
+                assignments,
               },
             },
           };
@@ -291,8 +308,7 @@ export function useSchedule() {
             plans: {
               ...s.plans,
               [weekStart]: {
-                ...plan,
-                status: 'review',
+                ...reopenHotels(plan, [assignment.locationId], s.locations),
                 assignments: [...plan.assignments, { ...assignment, id: uid('asg') }],
               },
             },
@@ -309,8 +325,11 @@ export function useSchedule() {
             plans: {
               ...s.plans,
               [weekStart]: {
-                ...plan,
-                status: 'review',
+                ...reopenHotels(
+                  plan,
+                  plan.assignments.filter((a) => a.id === assignmentId).map((a) => a.locationId),
+                  s.locations,
+                ),
                 assignments: plan.assignments.filter((a) => a.id !== assignmentId),
               },
             },
@@ -339,7 +358,17 @@ export function useSchedule() {
           });
           return {
             ...s,
-            plans: { ...s.plans, [weekStart]: { ...plan, status: 'review', assignments } },
+            plans: {
+              ...s.plans,
+              [weekStart]: {
+                ...reopenHotels(
+                  plan,
+                  plan.assignments.filter((a) => a.id === assignmentId).map((a) => a.locationId),
+                  s.locations,
+                ),
+                assignments,
+              },
+            },
           };
         });
       },
@@ -566,8 +595,13 @@ export function useSchedule() {
             plans: {
               ...s.plans,
               [weekStart]: {
-                ...plan,
-                status: 'review',
+                ...reopenHotels(
+                  plan,
+                  s.templates
+                    .filter((template) => day[template.id])
+                    .flatMap((template) => templateLocationIds(template)),
+                  s.locations,
+                ),
                 assignments,
                 overrides: { ...(plan.overrides || {}), [date]: day },
               },
@@ -599,7 +633,17 @@ export function useSchedule() {
             ...s,
             plans: {
               ...s.plans,
-              [weekStart]: { ...plan, status: 'review', assignments, overrides },
+              [weekStart]: {
+                ...reopenHotels(
+                  plan,
+                  s.templates
+                    .filter((template) => day[template.id])
+                    .flatMap((template) => templateLocationIds(template)),
+                  s.locations,
+                ),
+                assignments,
+                overrides,
+              },
             },
           };
         });
@@ -627,8 +671,9 @@ export function useSchedule() {
               (a) => a.locationId !== locationId && !oldTemplates.has(a.templateId),
             );
             plans[week] = {
-              ...plan,
-              status: assignments.length === plan.assignments.length ? plan.status : 'review',
+              ...(assignments.length === plan.assignments.length
+                ? plan
+                : reopenHotels(plan, [locationId], s.locations)),
               assignments,
             };
           }
@@ -709,16 +754,25 @@ export function useSchedule() {
           if (!request) return { ...s, requests };
 
           const next = { ...s, requests };
-          const weeks = new Set(datesBetween(request.start, request.end).map((d) => startOfWeek(d)));
+          // Rebuild the weeks the leave touches, using the hotel's own week start so a
+          // Monday-start hotel does not get a stray Sunday-keyed copy of the rota.
+          const weekStartsOn: 0 | 1 = s.locations[0]?.weekStartsOn === 1 ? 1 : 0;
+          const weeks = new Set(
+            datesBetween(request.start, request.end).map((d) => startOfWeek(d, weekStartsOn)),
+          );
           const plans = { ...s.plans };
           for (const week of weeks) {
-            plans[week] = {
-              weekStart: week,
-              status: 'review',
-              assignments: generateSchedule(next, week, plans[week]),
-              generatedAt: new Date().toISOString(),
-              overrides: plans[week]?.overrides,
-            };
+            plans[week] = carryHotelStatus(
+              plans[week],
+              {
+                weekStart: week,
+                status: 'review',
+                assignments: generateSchedule(next, week, plans[week]),
+                generatedAt: new Date().toISOString(),
+                overrides: plans[week]?.overrides,
+              },
+              next.locations,
+            );
           }
           return { ...next, plans };
         });
