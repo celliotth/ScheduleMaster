@@ -149,6 +149,8 @@ function ensureColumn(table, column, ddl) {
 
 ensureColumn('managers', 'active', 'active INTEGER NOT NULL DEFAULT 1');
 ensureColumn('managers', 'location_ids', 'location_ids TEXT');
+ensureColumn('audit_log', 'actor_id', 'actor_id TEXT');
+ensureColumn('audit_log', 'location_ids', 'location_ids TEXT');
 
 const app = express();
 app.set('trust proxy', 1);
@@ -335,6 +337,208 @@ function managesAllHotels(row) {
   return managerLocationIds(row).length === 0;
 }
 
+/* ------------------------------------------------------------------ */
+/* hotel scope for limited managers                                    */
+/* ------------------------------------------------------------------ */
+
+/** The hotels a manager may see, or null for an all-hotels manager. */
+function managerScope(row) {
+  const ids = managerLocationIds(row);
+  return ids.length ? new Set(ids) : null;
+}
+
+function inScope(scope, locationIds) {
+  return !scope || (locationIds || []).some((id) => scope.has(id));
+}
+
+function templateLocations(template) {
+  if (Array.isArray(template?.locationIds)) return template.locationIds;
+  return template?.locationId ? [template.locationId] : [];
+}
+
+function employeeVisible(scope, employee) {
+  return inScope(scope, employee?.locationIds);
+}
+
+/** The part of the schedule a limited manager is allowed to see. */
+function scopeState(state, scope) {
+  if (!state || !scope) return state;
+  const employees = (state.employees || []).filter((employee) => employeeVisible(scope, employee));
+  const visibleEmployees = new Set(employees.map((employee) => employee.id));
+  const templates = (state.templates || []).filter((template) =>
+    inScope(scope, templateLocations(template)),
+  );
+  const visibleTemplates = new Set(templates.map((template) => template.id));
+  const plans = {};
+  for (const [week, plan] of Object.entries(state.plans || {})) {
+    if (!plan) continue;
+    const overrides = {};
+    for (const [date, byTemplate] of Object.entries(plan.overrides || {})) {
+      const kept = Object.fromEntries(
+        Object.entries(byTemplate || {}).filter(([templateId]) => visibleTemplates.has(templateId)),
+      );
+      if (Object.keys(kept).length) overrides[date] = kept;
+    }
+    plans[week] = {
+      ...plan,
+      assignments: (plan.assignments || []).filter((assignment) => scope.has(assignment.locationId)),
+      ...(plan.overrides ? { overrides } : {}),
+    };
+  }
+  return {
+    ...state,
+    locations: (state.locations || []).filter((location) => scope.has(location.id)),
+    employees: employees.map((employee) => ({
+      ...employee,
+      locationIds: employee.locationIds.filter((id) => scope.has(id)),
+      homeLocationId:
+        employee.homeLocationId && scope.has(employee.homeLocationId)
+          ? employee.homeLocationId
+          : undefined,
+    })),
+    templates: templates.map((template) => {
+      const { locationId: _legacy, ...rest } = template;
+      return { ...rest, locationIds: templateLocations(template).filter((id) => scope.has(id)) };
+    }),
+    requests: (state.requests || []).filter((request) => visibleEmployees.has(request.employeeId)),
+    plans,
+  };
+}
+
+/**
+ * Put a limited manager's edited view back into the full schedule. Anything at
+ * hotels outside their list is taken from the saved copy, so they cannot change
+ * or delete it. Company-wide settings (name, rules, certificates) stay as saved.
+ */
+function mergeScopedState(full, incoming, scope) {
+  const out = { ...full };
+
+  const incomingLocations = new Map((incoming.locations || []).map((item) => [item.id, item]));
+  out.locations = full.locations.map((location) => {
+    if (!scope.has(location.id)) return location;
+    const edited = incomingLocations.get(location.id);
+    // The week start is shared by every hotel, so it stays as saved.
+    return edited ? { ...edited, id: location.id, weekStartsOn: location.weekStartsOn } : location;
+  });
+
+  const mergePlaced = (saved, edited, locationsOf) => {
+    const hidden = locationsOf(saved).filter((id) => !scope.has(id));
+    const shown = edited ? locationsOf(edited).filter((id) => scope.has(id)) : [];
+    return [...new Set([...shown, ...hidden])];
+  };
+
+  // Team members.
+  const incomingEmployees = new Map((incoming.employees || []).map((item) => [item.id, item]));
+  const fullEmployeeIds = new Set(full.employees.map((item) => item.id));
+  const employees = [];
+  for (const saved of full.employees) {
+    if (!employeeVisible(scope, saved)) {
+      employees.push(saved);
+      continue;
+    }
+    const edited = incomingEmployees.get(saved.id);
+    const locationIds = mergePlaced(saved, edited, (item) => item.locationIds || []);
+    if (!locationIds.length) continue; // Removed, and they work nowhere else.
+    const base = edited || saved;
+    const keepHome = saved.homeLocationId && !scope.has(saved.homeLocationId);
+    const homeLocationId = keepHome
+      ? saved.homeLocationId
+      : base.homeLocationId && locationIds.includes(base.homeLocationId)
+        ? base.homeLocationId
+        : edited
+          ? undefined
+          : locationIds[0];
+    employees.push({ ...base, id: saved.id, locationIds, homeLocationId });
+  }
+  for (const added of incoming.employees || []) {
+    if (fullEmployeeIds.has(added.id)) continue;
+    const locationIds = (added.locationIds || []).filter((id) => scope.has(id));
+    if (!locationIds.length) continue;
+    employees.push({
+      ...added,
+      locationIds,
+      homeLocationId: locationIds.includes(added.homeLocationId) ? added.homeLocationId : undefined,
+    });
+  }
+  out.employees = employees;
+
+  // Standard shifts.
+  const incomingTemplates = new Map((incoming.templates || []).map((item) => [item.id, item]));
+  const fullTemplateIds = new Set(full.templates.map((item) => item.id));
+  const templates = [];
+  const scopedTemplateIds = new Set();
+  for (const saved of full.templates) {
+    if (!inScope(scope, templateLocations(saved))) {
+      templates.push(saved);
+      continue;
+    }
+    scopedTemplateIds.add(saved.id);
+    const edited = incomingTemplates.get(saved.id);
+    const locationIds = mergePlaced(saved, edited, templateLocations);
+    if (!locationIds.length) continue;
+    const { locationId: _legacy, ...base } = edited || saved;
+    templates.push({ ...base, id: saved.id, locationIds });
+  }
+  for (const added of incoming.templates || []) {
+    if (fullTemplateIds.has(added.id)) continue;
+    const locationIds = templateLocations(added).filter((id) => scope.has(id));
+    if (!locationIds.length) continue;
+    const { locationId: _legacy, ...base } = added;
+    templates.push({ ...base, locationIds });
+    scopedTemplateIds.add(added.id);
+  }
+  out.templates = templates;
+
+  // Leave requests: their own team's come from the edit, everyone else's stay.
+  const visibleAfter = new Set(
+    employees.filter((item) => employeeVisible(scope, item)).map((item) => item.id),
+  );
+  const hiddenAfter = new Set(
+    employees.filter((item) => !employeeVisible(scope, item)).map((item) => item.id),
+  );
+  out.requests = [
+    ...full.requests.filter((request) => hiddenAfter.has(request.employeeId)),
+    ...(incoming.requests || []).filter((request) => visibleAfter.has(request.employeeId)),
+  ];
+
+  // Schedules: only shifts at their own hotels come from the edit.
+  const plans = {};
+  const weeks = new Set([...Object.keys(full.plans || {}), ...Object.keys(incoming.plans || {})]);
+  for (const week of weeks) {
+    const saved = full.plans?.[week];
+    const edited = incoming.plans?.[week];
+    if (!saved && !edited) continue;
+    const outside = (saved?.assignments || []).filter((item) => !scope.has(item.locationId));
+    // Their own hotels' shifts, never handed to someone from a hotel they can't see.
+    const inside = (edited?.assignments || []).filter(
+      (item) => scope.has(item.locationId) && !hiddenAfter.has(item.employeeId),
+    );
+    const meta = edited || saved;
+    const overrides = {};
+    const dates = new Set([
+      ...Object.keys(saved?.overrides || {}),
+      ...Object.keys(edited?.overrides || {}),
+    ]);
+    for (const date of dates) {
+      const kept = {
+        ...Object.fromEntries(
+          Object.entries(saved?.overrides?.[date] || {}).filter(([id]) => !scopedTemplateIds.has(id)),
+        ),
+        ...Object.fromEntries(
+          Object.entries(edited?.overrides?.[date] || {}).filter(([id]) => scopedTemplateIds.has(id)),
+        ),
+      };
+      if (Object.keys(kept).length) overrides[date] = kept;
+    }
+    const plan = { ...meta, weekStart: week, assignments: [...outside, ...inside] };
+    if (saved?.overrides || edited?.overrides) plan.overrides = overrides;
+    else delete plan.overrides;
+    plans[week] = plan;
+  }
+  out.plans = plans;
+  return out;
+}
+
 function publicManager(row, state) {
   if (!row) return null;
   const locations = managerLocationIds(row);
@@ -353,12 +557,16 @@ function publicManager(row, state) {
   };
 }
 
-function audit(actor, action, summary, weekStart = null, detail = null) {
+/**
+ * locationIds: the hotels an entry is about, so managers limited to some hotels
+ * only see their own. null means company-wide (all-hotels managers only).
+ */
+function audit(actor, action, summary, weekStart = null, detail = null, locationIds = null) {
   const text = String(summary || '').trim();
   if (!text) return;
   db.prepare(
-    `INSERT INTO audit_log (id, at, actor, actor_role, action, summary, week_start, detail)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    `INSERT INTO audit_log (id, at, actor, actor_role, action, summary, week_start, detail, actor_id, location_ids)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     uid('log'),
     nowIso(),
@@ -368,6 +576,8 @@ function audit(actor, action, summary, weekStart = null, detail = null) {
     text.slice(0, 1200),
     weekStart,
     detail ? JSON.stringify(detail).slice(0, 12000) : null,
+    actor?.id || null,
+    Array.isArray(locationIds) ? JSON.stringify([...new Set(locationIds)]) : null,
   );
 }
 
@@ -377,15 +587,21 @@ function notify(kind, title, body, tradeId = null) {
   ).run(uid('ntf'), kind, title, body, tradeId, nowIso());
 }
 
-function listNotifications(managerId) {
+function listNotifications(manager) {
+  const scope = managerScope(manager);
   const rows = db
     .prepare(
-      `SELECT n.*, CASE WHEN r.manager_id IS NULL THEN 0 ELSE 1 END AS is_read
+      `SELECT n.*, t.location_id AS trade_location,
+         CASE WHEN r.manager_id IS NULL THEN 0 ELSE 1 END AS is_read
        FROM notifications n
        LEFT JOIN notification_reads r ON r.notification_id = n.id AND r.manager_id = ?
-       ORDER BY n.created_at DESC LIMIT 50`,
+       LEFT JOIN trades t ON t.id = n.trade_id
+       ORDER BY n.created_at DESC LIMIT 300`,
     )
-    .all(managerId);
+    .all(manager.id)
+    // A manager limited to some hotels only hears about their own hotels.
+    .filter((row) => !scope || (row.trade_location && scope.has(row.trade_location)))
+    .slice(0, 50);
   return {
     items: rows.map((row) => ({
       id: row.id,
@@ -572,10 +788,16 @@ function stateChangeEntries(before, after) {
     const oldPlan = before.plans?.[week];
     const newPlan = after.plans?.[week];
     if (!newPlan) continue;
+    const weekLocations = [
+      ...new Set(
+        [...(oldPlan?.assignments || []), ...(newPlan.assignments || [])].map((item) => item.locationId),
+      ),
+    ];
     if (oldPlan?.status === 'published' && newPlan.status !== 'published') {
       entries.push({
         action: 'published-reopen',
         weekStart: week,
+        locationIds: weekLocations,
         summary: `Reopened the published rota for the week of ${week} for changes.`,
       });
     }
@@ -583,43 +805,39 @@ function stateChangeEntries(before, after) {
       entries.push({
         action: 'publish',
         weekStart: week,
+        locationIds: weekLocations,
         summary: `Published the rota for the week of ${week} — ${newPlan.assignments.length} shifts.`,
       });
     }
-    if (newPlan.status === 'published' && oldPlan?.status === 'published') {
-      const changes = diffAssignments(
-        before,
-        after,
-        oldPlan.assignments || [],
-        newPlan.assignments || [],
-      );
-      if (changes.length) {
+    // Shift-by-shift changes are logged per hotel, naming only that hotel's people.
+    const logEdits = (suffix) => {
+      for (const locationId of weekLocations) {
+        const changes = diffAssignments(
+          before,
+          after,
+          (oldPlan?.assignments || []).filter((item) => item.locationId === locationId),
+          (newPlan.assignments || []).filter((item) => item.locationId === locationId),
+        );
+        if (!changes.length) continue;
         const shown = changes.slice(0, 4).join('; ');
+        const hotel =
+          weekLocations.length > 1
+            ? (after.locations || []).find((item) => item.id === locationId)?.name
+            : '';
         entries.push({
           action: 'published-edit',
           weekStart: week,
-          summary: `Changed ${changes.length} shift${changes.length === 1 ? '' : 's'} on the published rota for the week of ${week}: ${shown}${changes.length > 4 ? `; +${changes.length - 4} more` : ''}.`,
+          locationIds: [locationId],
+          summary: `Changed ${changes.length} shift${changes.length === 1 ? '' : 's'}${hotel ? ` at ${hotel}` : ''} on the published rota for the week of ${week}${suffix}: ${shown}${changes.length > 4 ? `; +${changes.length - 4} more` : ''}.`,
         });
       }
-    }
+    };
+    if (newPlan.status === 'published' && oldPlan?.status === 'published') logEdits('');
     // Editing a published rota reopens it for approval. Keep recording the
     // individual shift changes while it sits in review, so the paper trail is
     // never just "reopened" with no detail.
     if (oldPlan && newPlan.status !== 'published' && (oldPlan.publishedAt || newPlan.publishedAt)) {
-      const changes = diffAssignments(
-        before,
-        after,
-        oldPlan.assignments || [],
-        newPlan.assignments || [],
-      );
-      if (changes.length) {
-        const shown = changes.slice(0, 4).join('; ');
-        entries.push({
-          action: 'published-edit',
-          weekStart: week,
-          summary: `Changed ${changes.length} shift${changes.length === 1 ? '' : 's'} on the published rota for the week of ${week} (now reopened for approval): ${shown}${changes.length > 4 ? `; +${changes.length - 4} more` : ''}.`,
-        });
-      }
+      logEdits(' (now reopened for approval)');
     }
   }
 
@@ -638,15 +856,42 @@ function stateChangeEntries(before, after) {
     })
     .map((item) => item.name);
   if (added.length || removed.length || edited.length) {
-    const parts = [];
-    if (added.length) parts.push(`added ${added.join(', ')}`);
-    if (removed.length) parts.push(`removed ${removed.join(', ')}`);
-    if (edited.length) {
-      parts.push(
-        `updated ${edited.length > 4 ? `${edited.slice(0, 4).join(', ')} and ${edited.length - 4} more` : edited.join(', ')}`,
-      );
+    // One entry per hotel, naming only that hotel's people, so a manager
+    // limited to some hotels never reads about anyone else's team.
+    const addedPeople = [...newEmployees.values()].filter((item) => !oldEmployees.has(item.id));
+    const removedPeople = [...oldEmployees.values()].filter((item) => !newEmployees.has(item.id));
+    const editedPeople = [...newEmployees.values()].filter((item) => {
+      const old = oldEmployees.get(item.id);
+      return old && JSON.stringify(old) !== JSON.stringify(item);
+    });
+    const locationsOf = (item) => (item.locationIds?.length ? item.locationIds : ['']);
+    const groups = new Set(
+      [...addedPeople, ...removedPeople, ...editedPeople].flatMap((item) => locationsOf(item)),
+    );
+    const hotelName = (id) =>
+      (after.locations || before.locations || []).find((item) => item.id === id)?.name || '';
+    for (const locationId of groups) {
+      const here = (list) =>
+        list.filter((item) => locationsOf(item).includes(locationId)).map((item) => item.name);
+      const groupAdded = here(addedPeople);
+      const groupRemoved = here(removedPeople);
+      const groupEdited = here(editedPeople);
+      const parts = [];
+      if (groupAdded.length) parts.push(`added ${groupAdded.join(', ')}`);
+      if (groupRemoved.length) parts.push(`removed ${groupRemoved.join(', ')}`);
+      if (groupEdited.length) {
+        parts.push(
+          `updated ${groupEdited.length > 4 ? `${groupEdited.slice(0, 4).join(', ')} and ${groupEdited.length - 4} more` : groupEdited.join(', ')}`,
+        );
+      }
+      const label = groups.size > 1 && hotelName(locationId) ? ` (${hotelName(locationId)})` : '';
+      entries.push({
+        action: 'team',
+        weekStart: null,
+        summary: `Team changes${label}: ${parts.join('; ')}.`,
+        locationIds: locationId ? [locationId] : null,
+      });
     }
-    entries.push({ action: 'team', weekStart: null, summary: `Team changes: ${parts.join('; ')}.` });
   }
 
   const templateSignature = (state) => JSON.stringify(state.templates || []);
@@ -663,15 +908,37 @@ function stateChangeEntries(before, after) {
     if (addedTemplates) parts.push(`${addedTemplates} added`);
     if (removedTemplates) parts.push(`${removedTemplates} removed`);
     if (changedTemplates) parts.push(`${changedTemplates} changed`);
+    const changedTemplateLocations = [...(before.templates || []), ...(after.templates || [])]
+      .filter((item) => {
+        const other = (before.templates || []).includes(item)
+          ? (after.templates || []).find((candidate) => candidate.id === item.id)
+          : (before.templates || []).find((candidate) => candidate.id === item.id);
+        return !other || JSON.stringify(other) !== JSON.stringify(item);
+      })
+      .flatMap((item) => templateLocations(item));
     entries.push({
       action: 'coverage',
       weekStart: null,
+      locationIds: changedTemplateLocations,
       summary: `Coverage updated: ${parts.join(', ') || 'shift lines changed'}.`,
     });
   }
 
   if (JSON.stringify(before.locations || []) !== JSON.stringify(after.locations || [])) {
-    entries.push({ action: 'locations', weekStart: null, summary: 'Hotel list updated.' });
+    const changedLocations = [...(before.locations || []), ...(after.locations || [])]
+      .filter((item) => {
+        const other = (before.locations || []).includes(item)
+          ? (after.locations || []).find((candidate) => candidate.id === item.id)
+          : (before.locations || []).find((candidate) => candidate.id === item.id);
+        return !other || JSON.stringify(other) !== JSON.stringify(item);
+      })
+      .map((item) => item.id);
+    entries.push({
+      action: 'locations',
+      weekStart: null,
+      summary: 'Hotel list updated.',
+      locationIds: changedLocations,
+    });
   }
   if (JSON.stringify(before.rules || {}) !== JSON.stringify(after.rules || {})) {
     entries.push({ action: 'rules', weekStart: null, summary: 'Scheduling rules updated.' });
@@ -684,6 +951,9 @@ function stateChangeEntries(before, after) {
     });
   }
 
+  const requestLocations = (request) =>
+    (after.employees || before.employees || []).find((item) => item.id === request.employeeId)
+      ?.locationIds || [];
   const oldRequests = new Map((before.requests || []).map((item) => [item.id, item]));
   for (const request of after.requests || []) {
     const old = oldRequests.get(request.id);
@@ -691,12 +961,14 @@ function stateChangeEntries(before, after) {
       entries.push({
         action: 'request',
         weekStart: null,
+        locationIds: requestLocations(request),
         summary: `New request from ${personName(after, request.employeeId)}: ${request.start} to ${request.end}.`,
       });
     } else if (old.status !== request.status) {
       entries.push({
         action: 'request-decision',
         weekStart: null,
+        locationIds: requestLocations(request),
         summary: `Marked ${personName(after, request.employeeId)}'s ${request.start}–${request.end} request as ${request.status}.`,
       });
     }
@@ -739,7 +1011,7 @@ function saveStateUnlocked(state, expectedRevision, actor = null) {
   reconcileAccess(state);
   if (actor) {
     for (const entry of stateChangeEntries(current.state, state)) {
-      audit(actor, entry.action, entry.summary, entry.weekStart);
+      audit(actor, entry.action, entry.summary, entry.weekStart, null, entry.locationIds ?? null);
     }
   }
   return { revision };
@@ -1060,20 +1332,34 @@ app.post('/api/auth/logout', (req, res) => {
 
 app.get('/api/state', requireManager, (req, res) => {
   const { state, revision } = readState();
-  res.json({ state, revision });
+  res.json({ state: scopeState(state, managerScope(req.manager)), revision });
 });
 
 app.put('/api/state', requireManager, async (req, res, next) => {
   try {
-    const result = await saveStateLocked(req.body?.state, req.body?.baseRevision, {
-      id: req.manager.id,
-      name: req.manager.name,
-      role: 'manager',
+    const scope = managerScope(req.manager);
+    const actor = { id: req.manager.id, name: req.manager.name, role: 'manager' };
+    const result = await withStateLock(() => {
+      if (!scope) return saveStateUnlocked(req.body?.state, req.body?.baseRevision, actor);
+      // A manager limited to some hotels edits only their part of the schedule.
+      const current = readState();
+      if (!current.state) {
+        throw Object.assign(new Error('An all-hotels manager has to set up the schedule first.'), {
+          status: 403,
+        });
+      }
+      if (!validState(req.body?.state)) {
+        throw Object.assign(new Error('That schedule data is not in the expected shape.'), {
+          status: 400,
+        });
+      }
+      const merged = mergeScopedState(current.state, req.body.state, scope);
+      return saveStateUnlocked(merged, req.body?.baseRevision, actor);
     });
     if (result.conflict) {
       return res.status(409).json({
         error: 'Another change was saved first. The latest version has been loaded.',
-        state: result.state,
+        state: scopeState(result.state, scope),
         revision: result.revision,
       });
     }
@@ -1678,6 +1964,8 @@ app.post('/api/staff/trades', requireStaff, async (req, res, next) => {
         'trade-open',
         `Offered ${assignment.date} ${assignment.start}–${assignment.end} for trade.`,
         week,
+        null,
+        [assignment.locationId],
       );
       return { trade: tradeView(tradeRow(id), state), link: tradeLink(req, token) };
     });
@@ -1711,6 +1999,8 @@ app.post('/api/staff/trades/:id/cancel', requireStaff, (req, res) => {
     'trade-cancel',
     `Withdrew ${row.date} ${row.start}–${row.end} from the trade board.`,
     row.week_start,
+    null,
+    [row.location_id],
   );
   res.json({ ok: true });
 });
@@ -1905,20 +2195,28 @@ app.get('/api/trades', requireManager, (req, res) => {
   const { state } = readState();
   if (!state) return res.json({ trades: [], settings: getSettings() });
   expireOpenTrades();
-  const rows = db.prepare('SELECT * FROM trades ORDER BY created_at DESC LIMIT 200').all();
+  const scope = managerScope(req.manager);
+  const rows = db
+    .prepare('SELECT * FROM trades ORDER BY created_at DESC LIMIT 500')
+    .all()
+    .filter((row) => !scope || scope.has(row.location_id))
+    .slice(0, 200);
   const trades = rows.map((row) => tradeView(row, state));
   ensureTradeAlerts(state);
   res.json({
     trades,
     settings: getSettings(),
-    notifications: listNotifications(req.manager.id),
+    notifications: listNotifications(req.manager),
     minHours: TRADE_MIN_HOURS,
   });
 });
 
 app.post('/api/trades/:id/cancel', requireManager, (req, res) => {
   const row = tradeRow(req.params.id);
-  if (!row) return res.status(404).json({ error: 'That trade was not found.' });
+  const scope = managerScope(req.manager);
+  if (!row || (scope && !scope.has(row.location_id))) {
+    return res.status(404).json({ error: 'That trade was not found.' });
+  }
   if (row.status !== 'open' && row.status !== 'claimed') {
     return res.status(409).json({ error: 'That trade is already closed.' });
   }
@@ -1937,11 +2235,16 @@ app.post('/api/trades/:id/cancel', requireManager, (req, res) => {
     'trade-cancel',
     `Cancelled the ${row.date} ${row.start}–${row.end} trade.`,
     row.week_start,
+    null,
+    [row.location_id],
   );
   res.json({ ok: true });
 });
 
 app.put('/api/trades/settings', requireManager, (req, res) => {
+  if (!managesAllHotels(req.manager)) {
+    return res.status(403).json({ error: 'Only an all-hotels manager can change this setting.' });
+  }
   const settings = saveSettings({ ...getSettings(), tradesEnabled: Boolean(req.body?.enabled) });
   audit(
     { id: req.manager.id, name: req.manager.name, role: 'manager' },
@@ -1957,7 +2260,7 @@ app.put('/api/trades/settings', requireManager, (req, res) => {
 
 app.get('/api/notifications', requireManager, (req, res) => {
   ensureTradeAlerts(readState().state);
-  res.json(listNotifications(req.manager.id));
+  res.json(listNotifications(req.manager));
 });
 
 app.post('/api/notifications/read', requireManager, (req, res) => {
@@ -1968,12 +2271,28 @@ app.post('/api/notifications/read', requireManager, (req, res) => {
     'INSERT OR IGNORE INTO notification_reads (manager_id, notification_id, at) VALUES (?, ?, ?)',
   );
   for (const id of ids) insert.run(req.manager.id, id, nowIso());
-  res.json({ ok: true, ...listNotifications(req.manager.id) });
+  res.json({ ok: true, ...listNotifications(req.manager) });
 });
 
 app.get('/api/activity', requireManager, (req, res) => {
   const limit = Math.min(300, Math.max(1, Number(req.query.limit) || 120));
-  const rows = db.prepare('SELECT * FROM audit_log ORDER BY at DESC LIMIT ?').all(limit);
+  const scope = managerScope(req.manager);
+  const rows = scope
+    ? db
+        .prepare('SELECT * FROM audit_log ORDER BY at DESC LIMIT 3000')
+        .all()
+        // Limited managers see their own actions and entries about their hotels.
+        .filter((row) => {
+          if (row.actor_id === req.manager.id) return true;
+          try {
+            const ids = JSON.parse(row.location_ids || 'null');
+            return Array.isArray(ids) && ids.some((id) => scope.has(id));
+          } catch {
+            return false;
+          }
+        })
+        .slice(0, limit)
+    : db.prepare('SELECT * FROM audit_log ORDER BY at DESC LIMIT ?').all(limit);
   res.json({
     items: rows.map((row) => ({
       id: row.id,
@@ -2002,14 +2321,19 @@ function managerLastSeen(managerId) {
 
 app.get('/api/managers', requireManager, (req, res) => {
   const { state } = readState();
-  const rows = db.prepare('SELECT * FROM managers ORDER BY created_at').all();
+  // A manager limited to some hotels only sees their own account.
+  const rows = db
+    .prepare('SELECT * FROM managers ORDER BY created_at')
+    .all()
+    .filter((row) => managesAllHotels(req.manager) || row.id === req.manager.id);
+  const scope = managerScope(req.manager);
   res.json({
     managers: rows.map((row) => ({
       ...publicManager(row, state),
       isYou: row.id === req.manager.id,
       lastSeen: managerLastSeen(row.id),
     })),
-    locations: state?.locations || [],
+    locations: (state?.locations || []).filter((location) => !scope || scope.has(location.id)),
   });
 });
 
@@ -2151,7 +2475,8 @@ app.get('/api/access/cycles', requireManager, (req, res) => {
   const { state } = readState();
   if (!state) return res.json({ cycles: [] });
   ensureCycles(state);
-  const cycles = state.locations.map((location) => {
+  const scope = managerScope(req.manager);
+  const cycles = state.locations.filter((location) => !scope || scope.has(location.id)).map((location) => {
     const cycle = currentCycle(location.id);
     return {
       locationId: location.id,
@@ -2203,7 +2528,8 @@ app.get('/api/access', requireManager, (req, res) => {
     .all();
   const lastSeen = new Map(lastSeenRows.map((row) => [row.employee_id, row.last_seen]));
 
-  const staff = state.employees.map((employee) => {
+  const scope = managerScope(req.manager);
+  const staff = state.employees.filter((employee) => employeeVisible(scope, employee)).map((employee) => {
     const access = accessRow(employee.id) || { active: 0, pin_hash: null, access_until: null };
     const days = new Set(
       assignments
@@ -2246,7 +2572,10 @@ app.get('/api/access', requireManager, (req, res) => {
       pinSet: Boolean(access.pin_hash),
       accessUntil: access.access_until || null,
       locations: state.locations
-        .filter((location) => employee.locationIds.includes(location.id))
+        .filter(
+          (location) =>
+            employee.locationIds.includes(location.id) && (!scope || scope.has(location.id)),
+        )
         .map((location) => ({ id: location.id, name: location.name, color: location.color })),
       scheduledDays: days.size,
       onLeave,
@@ -2258,7 +2587,7 @@ app.get('/api/access', requireManager, (req, res) => {
     };
   });
 
-  const cycles = state.locations.map((location) => {
+  const cycles = state.locations.filter((location) => !scope || scope.has(location.id)).map((location) => {
     const cycle = currentCycle(location.id);
     return {
       locationId: location.id,
@@ -2287,7 +2616,10 @@ app.post('/api/access/cycle', requireManager, async (req, res, next) => {
       const { state } = readState();
       if (!state) throw Object.assign(new Error('Set up the schedule first.'), { status: 404 });
       const location = state.locations.find((item) => item.id === locationId);
-      if (!location) throw Object.assign(new Error('That hotel was not found.'), { status: 404 });
+      const scope = managerScope(req.manager);
+      if (!location || (scope && !scope.has(location.id))) {
+        throw Object.assign(new Error('That hotel was not found.'), { status: 404 });
+      }
       const cycle = rotateCycle(locationId);
       revokeSessionsForLocation(state, locationId);
       return {
@@ -2311,7 +2643,9 @@ app.post('/api/access/pins', requireManager, async (req, res, next) => {
       if (!state) throw Object.assign(new Error('Set up the schedule first.'), { status: 404 });
       ensureAccessRows(state);
       const out = [];
+      const scope = managerScope(req.manager);
       for (const employee of state.employees) {
+        if (!employeeVisible(scope, employee)) continue;
         const access = accessRow(employee.id);
         if (!access || !access.active || access.pin_hash) continue;
         const pin = generatePin(employee.id);
@@ -2340,7 +2674,9 @@ app.post('/api/access/employee/:id/pin', requireManager, async (req, res, next) 
       const { state } = readState();
       if (!state) throw Object.assign(new Error('Set up the schedule first.'), { status: 404 });
       const employee = state.employees.find((item) => item.id === employeeId);
-      if (!employee) throw Object.assign(new Error('That employee was not found.'), { status: 404 });
+      if (!employee || !employeeVisible(managerScope(req.manager), employee)) {
+        throw Object.assign(new Error('That employee was not found.'), { status: 404 });
+      }
       ensureAccessRows(state);
       const requested = req.body?.pin == null ? '' : String(req.body.pin).trim();
       const hasCustomPin = requested.length > 0;
@@ -2383,7 +2719,9 @@ app.post('/api/access/employee/:id/active', requireManager, async (req, res, nex
       const { state } = readState();
       if (!state) throw Object.assign(new Error('Set up the schedule first.'), { status: 404 });
       const employee = state.employees.find((item) => item.id === employeeId);
-      if (!employee) throw Object.assign(new Error('That employee was not found.'), { status: 404 });
+      if (!employee || !employeeVisible(managerScope(req.manager), employee)) {
+        throw Object.assign(new Error('That employee was not found.'), { status: 404 });
+      }
       ensureAccessRows(state);
       db.prepare('UPDATE staff_access SET active = ? WHERE employee_id = ?').run(
         active ? 1 : 0,
@@ -2401,6 +2739,10 @@ app.post('/api/access/employee/:id/active', requireManager, async (req, res, nex
 
 app.post('/api/access/employee/:id/revoke', requireManager, (req, res) => {
   const employeeId = String(req.params.id);
+  const employee = readState().state?.employees?.find((item) => item.id === employeeId);
+  if (!employee || !employeeVisible(managerScope(req.manager), employee)) {
+    return res.status(404).json({ error: 'That employee was not found.' });
+  }
   revokeStaffSessions(employeeId);
   res.json({ ok: true, employeeId });
 });
@@ -2415,7 +2757,9 @@ app.post('/api/access/employee/:id/extend', requireManager, async (req, res, nex
       const { state } = readState();
       if (!state) throw Object.assign(new Error('Set up the schedule first.'), { status: 404 });
       const employee = state.employees.find((item) => item.id === employeeId);
-      if (!employee) throw Object.assign(new Error('That employee was not found.'), { status: 404 });
+      if (!employee || !employeeVisible(managerScope(req.manager), employee)) {
+        throw Object.assign(new Error('That employee was not found.'), { status: 404 });
+      }
       ensureAccessRows(state);
       // Set the cutoff exactly, so moving the date earlier ends access sooner
       // instead of leaving the previous, longer session running.
@@ -2437,6 +2781,9 @@ app.post('/api/access/employee/:id/extend', requireManager, async (req, res, nex
 });
 
 app.put('/api/access/settings', requireManager, (req, res) => {
+  if (!managesAllHotels(req.manager)) {
+    return res.status(403).json({ error: 'Only an all-hotels manager can change these settings.' });
+  }
   const settings = saveSettings({
     teamVisibility: req.body?.teamVisibility,
     requireAck: Boolean(req.body?.requireAck),

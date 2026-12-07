@@ -192,3 +192,126 @@ test('changes sent from another website are refused', async () => {
   const same = await call('POST', '/api/access/pins', {}, ownerToken, { origin: base });
   assert.equal(same.status, 200);
 });
+
+test('a manager limited to one hotel only sees and changes that hotel', async () => {
+  const current = await call('GET', '/api/state', undefined, ownerToken);
+  const person = (id: string, locationIds: string[]) => ({
+    id,
+    name: `${id} Person`,
+    roles: ['front-desk'],
+    locationIds,
+    homeLocationId: locationIds[0],
+    targetHours: 30,
+    maxHours: 40,
+    availability: [],
+    extra: [],
+  });
+  const shift = (id: string, employeeId: string, locationId: string) => ({
+    id,
+    date: week,
+    employeeId,
+    locationId,
+    role: 'front-desk',
+    templateId: `fd-${locationId}`,
+    start: '07:00',
+    end: '15:00',
+    source: 'auto',
+    tags: [],
+  });
+  const full = {
+    companyName: 'Two Hotels',
+    rules: { noBackToBack: true },
+    locations: [
+      { id: 'lake', name: 'Lakeside', color: '#111', weekStartsOn: 0 },
+      { id: 'harbor', name: 'Harbor', color: '#222', weekStartsOn: 0 },
+    ],
+    employees: [person('ann', ['lake']), person('bob', ['harbor']), person('sam', ['lake', 'harbor'])],
+    templates: [
+      { id: 'fd-lake', locationIds: ['lake'], label: 'Desk', role: 'front-desk', weekdays: [0], start: '07:00', end: '15:00', headcount: 1 },
+      { id: 'fd-harbor', locationIds: ['harbor'], label: 'Desk', role: 'front-desk', weekdays: [0], start: '07:00', end: '15:00', headcount: 1 },
+    ],
+    requests: [
+      { id: 'r-ann', employeeId: 'ann', start: week, end: week, note: '', status: 'pending', createdAt: '' },
+      { id: 'r-bob', employeeId: 'bob', start: week, end: week, note: '', status: 'pending', createdAt: '' },
+    ],
+    plans: {
+      [week]: {
+        weekStart: week,
+        status: 'review',
+        generatedAt: '',
+        assignments: [shift('s-lake', 'ann', 'lake'), shift('s-harbor', 'bob', 'harbor')],
+      },
+    },
+  };
+  const put = await call('PUT', '/api/state', { state: full, baseRevision: current.json.revision }, ownerToken);
+  assert.equal(put.status, 200);
+
+  const added = await call(
+    'POST',
+    '/api/managers',
+    { name: 'Lake Lead', email: 'lake@example.com', password: 'lake-password', locationIds: ['lake'] },
+    ownerToken,
+  );
+  assert.equal(added.status, 200);
+  const lead = (await call('POST', '/api/auth/login', { email: 'lake@example.com', password: 'lake-password' })).json.token;
+
+  // What they load.
+  const view = await call('GET', '/api/state', undefined, lead);
+  const seen = view.json.state;
+  assert.deepEqual(seen.locations.map((l: { id: string }) => l.id), ['lake']);
+  assert.deepEqual(seen.employees.map((e: { id: string }) => e.id), ['ann', 'sam']);
+  assert.deepEqual(seen.employees.find((e: { id: string }) => e.id === 'sam').locationIds, ['lake']);
+  assert.deepEqual(seen.templates.map((t: { id: string }) => t.id), ['fd-lake']);
+  assert.deepEqual(seen.requests.map((r: { id: string }) => r.id), ['r-ann']);
+  assert.deepEqual(seen.plans[week].assignments.map((a: { id: string }) => a.id), ['s-lake']);
+
+  // What they try to change.
+  const edited = structuredClone(seen);
+  edited.companyName = 'Renamed';
+  edited.rules = { noBackToBack: false };
+  edited.employees = edited.employees
+    .filter((e: { id: string }) => e.id !== 'sam')
+    .map((e: { id: string; maxHours: number }) => (e.id === 'ann' ? { ...e, maxHours: 32 } : e));
+  edited.employees.push(person('new', ['lake', 'harbor']));
+  edited.plans[week].assignments = [
+    shift('s-lake-2', 'new', 'lake'),
+    shift('sneaky', 'ann', 'harbor'),
+    shift('poach', 'bob', 'lake'),
+  ];
+  edited.requests = [];
+  const save = await call('PUT', '/api/state', { state: edited, baseRevision: view.json.revision }, lead);
+  assert.equal(save.status, 200);
+
+  const after = (await call('GET', '/api/state', undefined, ownerToken)).json.state;
+  assert.equal(after.companyName, 'Two Hotels');
+  assert.deepEqual(after.rules, { noBackToBack: true });
+  const byId = Object.fromEntries(after.employees.map((e: { id: string }) => [e.id, e]));
+  assert.equal(byId.ann.maxHours, 32);
+  assert.deepEqual(byId.sam.locationIds, ['harbor'], 'Sam keeps their other hotel');
+  assert.equal(byId.sam.homeLocationId, 'harbor');
+  assert.deepEqual(byId.new.locationIds, ['lake']);
+  assert.ok(byId.bob);
+  assert.deepEqual(
+    after.plans[week].assignments.map((a: { id: string }) => a.id).sort(),
+    ['s-harbor', 's-lake-2'],
+  );
+  assert.deepEqual(after.requests.map((r: { id: string }) => r.id), ['r-bob']);
+
+  // Other screens are limited too.
+  const access = await call('GET', `/api/access?week=${week}`, undefined, lead);
+  assert.deepEqual(
+    access.json.staff.map((s: { employeeId: string }) => s.employeeId).sort(),
+    ['ann', 'new'],
+  );
+  assert.deepEqual(access.json.cycles.map((c: { locationId: string }) => c.locationId), ['lake']);
+  const managers = await call('GET', '/api/managers', undefined, lead);
+  assert.equal(managers.json.managers.length, 1);
+  const bobPin = await call('POST', '/api/access/employee/bob/pin', {}, lead);
+  assert.equal(bobPin.status, 404);
+  const settings = await call('PUT', '/api/trades/settings', { enabled: false }, lead);
+  assert.equal(settings.status, 403);
+  const activity = await call('GET', '/api/activity', undefined, lead);
+  assert.ok(
+    activity.json.items.every((item: { summary: string }) => !item.summary.includes('bob Person')),
+  );
+});
