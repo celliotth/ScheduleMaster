@@ -387,7 +387,13 @@ function scoreFor(
   );
 }
 
-function chooseCandidate(ctx: Ctx, need: Need, gap: Interval, phase: 1 | 2 | 3): WorkItem | null {
+function chooseCandidate(
+  ctx: Ctx,
+  need: Need,
+  gap: Interval,
+  phase: 1 | 2 | 3,
+  onlyEmployeeId?: string,
+): WorkItem | null {
   const rules = ctx.rules;
   const dailyCap = Math.min(
     phase === 1 ? DAILY_SOFT : DAILY_HARD,
@@ -400,6 +406,7 @@ function chooseCandidate(ctx: Ctx, need: Need, gap: Interval, phase: 1 | 2 | 3):
   const options: { score: number; item: WorkItem; full: boolean }[] = [];
 
   for (const emp of ctx.state.employees) {
+    if (onlyEmployeeId && emp.id !== onlyEmployeeId) continue;
     const isManager = emp.kind === 'manager';
     // Managers cover only after the normal team and overtime have had their go.
     if (phase === 3 ? !isManager : isManager) continue;
@@ -537,6 +544,102 @@ function fill(ctx: Ctx, phase: 1 | 2 | 3): boolean {
   return any;
 }
 
+function uncoveredMinutes(ctx: Ctx, need: Need): number {
+  return uncoveredIntervals(need, roleItems(ctx.pool, need)).reduce(
+    (sum, gap) => sum + (gap.end - gap.start),
+    0,
+  );
+}
+
+function needForItem(ctx: Ctx, item: WorkItem): Need | undefined {
+  return ctx.needs.find(
+    (n) => n.templateId === item.templateId && n.date === item.date && n.locationId === item.locationId,
+  );
+}
+
+/** Fill whatever is open on one need with regular staff only. Returns the shifts added. */
+function refillWithStaff(ctx: Ctx, need: Need): WorkItem[] {
+  const added: WorkItem[] = [];
+  for (let guard = 0; guard < 10; guard += 1) {
+    const gaps = uncoveredIntervals(need, roleItems(ctx.pool, need));
+    if (!gaps.length) break;
+    let picked: WorkItem | null = null;
+    for (const gap of gaps) {
+      picked = chooseCandidate(ctx, need, gap, 2);
+      if (picked) break;
+    }
+    if (!picked) break;
+    ctx.pool.push(picked);
+    added.push(picked);
+  }
+  return added;
+}
+
+/**
+ * Before a manager is called in, try a swap: a team member who could cover the
+ * open shift but has run out of hours (or is busy that day) hands one of their
+ * other auto-filled shifts to a colleague who still has room, and takes the open
+ * shift instead. Only swaps that leave fewer open hours overall are kept.
+ */
+function relieve(ctx: Ctx): boolean {
+  let any = false;
+  for (let round = 0; round < 6; round += 1) {
+    let progress = false;
+    for (const need of ctx.needs) {
+      const gaps = uncoveredIntervals(need, roleItems(ctx.pool, need));
+      for (const gap of gaps) {
+        if (gap.end - gap.start < MIN_SEGMENT) continue;
+        if (trySwapInto(ctx, need, gap)) {
+          progress = true;
+          any = true;
+          break;
+        }
+      }
+    }
+    if (!progress) break;
+  }
+  return any;
+}
+
+function trySwapInto(ctx: Ctx, need: Need, gap: Interval): boolean {
+  for (const emp of ctx.state.employees) {
+    if (emp.kind === 'manager') continue;
+    if (!emp.roles.includes(need.role) || !emp.locationIds.includes(need.locationId)) continue;
+    if (need.requires.some((cert) => !(emp.certifications || []).includes(cert))) continue;
+    const covers = availabilityWindows(ctx.state, emp, need.date).some(
+      (w) => Math.min(w.end, gap.end) - Math.max(w.start, gap.start) >= MIN_SEGMENT,
+    );
+    if (!covers) continue;
+    const theirs = ctx.pool.filter(
+      (i) =>
+        i.employeeId === emp.id &&
+        i.source === 'auto' &&
+        !i.tags.includes('locked') &&
+        !(i.date === need.date && i.templateId === need.templateId && i.locationId === need.locationId),
+    );
+    for (const moved of theirs) {
+      const otherNeed = needForItem(ctx, moved);
+      if (!otherNeed) continue;
+      const before = uncoveredMinutes(ctx, need) + uncoveredMinutes(ctx, otherNeed);
+      const at = ctx.pool.indexOf(moved);
+      ctx.pool.splice(at, 1);
+      const take = chooseCandidate(ctx, need, gap, 2, emp.id);
+      if (!take) {
+        ctx.pool.splice(at, 0, moved);
+        continue;
+      }
+      ctx.pool.push(take);
+      const refill = refillWithStaff(ctx, otherNeed);
+      const after = uncoveredMinutes(ctx, need) + uncoveredMinutes(ctx, otherNeed);
+      if (after < before) return true;
+      // Undo: the swap did not leave fewer open hours.
+      for (const item of [take, ...refill]) ctx.pool.splice(ctx.pool.indexOf(item), 1);
+      ctx.pool.splice(at, 0, moved);
+    }
+  }
+  return false;
+}
+
 /** If a gap sits directly beside an existing shift, offer to lengthen that shift (flagged for approval). */
 function extend(ctx: Ctx): boolean {
   let progress = true;
@@ -646,23 +749,30 @@ export function generateSchedule(
         (n) => n.templateId === a.templateId && n.date === newDate && n.locationId === a.locationId,
       );
       if (!need) continue;
-      if (emp.kind === 'manager') {
-        const requiredLevel =
-          need.role === 'breakfast' || need.role === 'front-desk'
-            ? 'front-of-house'
-            : need.role === 'maintenance' || need.role === 'laundry'
-              ? 'back-of-house'
-              : 'all';
-        const level = emp.managerLevel || 'all';
-        if (level !== 'all' && level !== requiredLevel) continue;
-      }
+      // Managers are never carried forward: last week's cover was a stopgap, so
+      // the team gets first go at that shift again this week.
+      if (emp.kind === 'manager') continue;
+      // The person must still be trained, based and certified for this shift.
+      if (!emp.roles.includes(need.role) || !emp.locationIds.includes(need.locationId)) continue;
+      if (need.requires.some((cert) => !(emp.certifications || []).includes(cert))) continue;
       // Availability check: the person must still cover this shift.
       const s = toMin(a.start);
       let e = toMin(a.end);
       if (e <= s) e += 24 * 60;
       const wins = availabilityWindows(state, emp, newDate);
       if (!wins.some((w) => w.start <= s && w.end >= e)) continue;
-      const shifted = { ...a, id: uid('asg'), date: newDate };
+      // Never carry someone past their weekly maximum.
+      if (weeklyMinutes(pool, emp.id) + (e - s) > emp.maxHours * 60) continue;
+      // The copy is a fresh draft: Regenerate may rebalance it, and last week's
+      // overtime / extension / trade flags do not apply to this week.
+      const shifted: Assignment = {
+        ...a,
+        id: uid('asg'),
+        date: newDate,
+        source: 'auto',
+        tags: [],
+        note: undefined,
+      };
       pool.push(itemFromAssignment(shifted));
     }
   }
@@ -700,6 +810,8 @@ export function generateSchedule(
   };
   fill(ctx, 1);
   fill(ctx, 2);
+  // Swap shifts around the team before anyone senior is pulled in.
+  if (relieve(ctx)) fill(ctx, 2);
   // Shifts are no longer extended to cover gaps; leave them for manual assignment.
   // Managers are the last resort: only gaps that survived staff and overtime.
   fill(ctx, 3);
@@ -806,7 +918,8 @@ export function assignableEmployees(state: AppState, gap: UncoveredGap): Candida
   const template = state.templates.find((item) => item.id === gap.templateId);
   const requires = template?.requires || [];
   // Best-effort view of the current week so hours can inform the ranking.
-  const weekStart = startOfWeek(gap.date, 0);
+  // Use the hotel's own week start (Sunday or Monday) so the right week's hours count.
+  const weekStart = startOfWeek(gap.date, state.locations[0]?.weekStartsOn === 1 ? 1 : 0);
   const plan = state.plans[weekStart];
   const weeklyFor = (empId: string) =>
     (plan?.assignments || [])

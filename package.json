@@ -13,7 +13,8 @@
     "build": "tsc --noEmit && vite build",
     "start": "NODE_ENV=production node server/index.mjs",
     "server": "node server/index.mjs",
-    "preview": "vite preview --host 0.0.0.0"
+    "preview": "vite preview --host 0.0.0.0",
+    "test": "tsx --test 'src/**/*.test.ts'"
   },
   "dependencies": {
     "express": "^5.3.0",
@@ -27,6 +28,7 @@
     "@types/react": "^18.3.12",
     "@types/react-dom": "^18.3.1",
     "@vitejs/plugin-react": "^4.3.4",
+    "tsx": "^4.23.15",
     "typescript": "^5.6.3",
     "vite": "^5.4.11"
   }

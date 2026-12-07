@@ -709,7 +709,12 @@ export function useSchedule() {
           if (!request) return { ...s, requests };
 
           const next = { ...s, requests };
-          const weeks = new Set(datesBetween(request.start, request.end).map((d) => startOfWeek(d)));
+          // Rebuild the weeks the leave touches, using the hotel's own week start so a
+          // Monday-start hotel does not get a stray Sunday-keyed copy of the rota.
+          const weekStartsOn: 0 | 1 = s.locations[0]?.weekStartsOn === 1 ? 1 : 0;
+          const weeks = new Set(
+            datesBetween(request.start, request.end).map((d) => startOfWeek(d, weekStartsOn)),
+          );
           const plans = { ...s.plans };
           for (const week of weeks) {
             plans[week] = {
