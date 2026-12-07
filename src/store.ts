@@ -35,6 +35,8 @@ export function newPlan(state: AppState, weekStart: string): Plan {
 
 export interface ScheduleActions {
   regenerate(weekStart: string): void;
+  /** Replace a week with a fresh rota seeded from the week before it. */
+  rebuildFromPreviousWeek(weekStart: string): void;
   fillGaps(weekStart: string): void;
   autoFillGroup(weekStart: string, roles: RoleId[]): void;
   /** Publish every hotel, or only the hotels listed. */
@@ -98,12 +100,43 @@ export function useSchedule() {
     }
     saving.current = true;
     try {
-      const result = await api<{ revision: number }>('/api/state', {
+      const result = await api<{
+        revision: number;
+        /** Present when a shift was refused because of another hotel. */
+        state?: AppState;
+        conflicts?: { employeeId: string; date: string; start: string; end: string }[];
+      }>('/api/state', {
         method: 'PUT',
         body: JSON.stringify({ state: next, baseRevision: revision.current }),
       });
       revision.current = result.revision;
-      setSyncNotice('');
+      if (result.conflicts?.length) {
+        // A shared team member was already working at another hotel at that time.
+        // The server saved everything else and sent the rota back without those
+        // shifts, so the screen matches what was actually saved.
+        const names = [
+          ...new Set(
+            result.conflicts.map(
+              (item) =>
+                next.employees.find((employee) => employee.id === item.employeeId)?.name ||
+                'A team member',
+            ),
+          ),
+        ];
+        if (result.state) {
+          skipSave.current = true;
+          setState(normaliseState(result.state));
+        }
+        setSyncNotice(
+          `${names.join(', ')} ${names.length === 1 ? 'is' : 'are'} already booked at another hotel at that time, so ${
+            result.conflicts.length === 1
+              ? 'that shift was'
+              : `those ${result.conflicts.length} shifts were`
+          } not saved.`,
+        );
+      } else {
+        setSyncNotice('');
+      }
     } catch (error) {
       if (error instanceof ApiError && error.status === 409) {
         const data = error.data as { state: AppState; revision: number };
@@ -226,6 +259,25 @@ export function useSchedule() {
                 },
                 s.locations,
               ),
+            },
+          };
+        });
+      },
+
+      rebuildFromPreviousWeek(weekStart) {
+        setState((s) => {
+          const previousWeekPlan = s.plans[addDays(weekStart, -7)];
+          if (!previousWeekPlan) return s;
+          return {
+            ...s,
+            plans: {
+              ...s.plans,
+              [weekStart]: {
+                weekStart,
+                status: 'review',
+                assignments: generateSchedule(s, weekStart, undefined, { previousWeekPlan }),
+                generatedAt: new Date().toISOString(),
+              },
             },
           };
         });

@@ -354,3 +354,98 @@ test('each hotel can be published on its own, and limited managers only publish 
   assert.equal(after.locationStatus.lake.status, 'published');
   assert.equal(after.status, 'review');
 });
+
+test('shared staff cannot be double-booked across hotels by a limited manager', async () => {
+  const current = await call('GET', '/api/state', undefined, ownerToken);
+  const state = current.json.state;
+  // Sam works at both hotels. Lakeside's manager cannot see Harbor, but Sam is
+  // already working the same hours there.
+  state.employees = state.employees.map((employee: { id: string }) =>
+    employee.id === 'sam'
+      ? { ...employee, locationIds: ['lake', 'harbor'], homeLocationId: 'lake' }
+      : employee,
+  );
+  state.plans[week] = {
+    weekStart: week,
+    status: 'review',
+    generatedAt: '',
+    assignments: [
+      {
+        id: 'sam-harbor',
+        date: week,
+        employeeId: 'sam',
+        locationId: 'harbor',
+        role: 'front-desk',
+        templateId: 'fd-harbor',
+        start: '07:00',
+        end: '15:00',
+        source: 'auto',
+        tags: [],
+      },
+    ],
+  };
+  const saved = await call(
+    'PUT',
+    '/api/state',
+    { state, baseRevision: current.json.revision },
+    ownerToken,
+  );
+  assert.equal(saved.status, 200);
+
+  const lead = (
+    await call('POST', '/api/auth/login', {
+      email: 'lake@example.com',
+      password: 'lake-password',
+    })
+  ).json.token;
+  const view = await call('GET', '/api/state', undefined, lead);
+  const edited = structuredClone(view.json.state);
+  edited.plans[week].assignments.push(
+    {
+      id: 'sam-lake-clash',
+      date: week,
+      employeeId: 'sam',
+      locationId: 'lake',
+      role: 'front-desk',
+      templateId: 'fd-lake',
+      start: '07:00',
+      end: '15:00',
+      source: 'manual',
+      tags: [],
+    },
+    {
+      id: 'sam-lake-evening',
+      date: week,
+      employeeId: 'sam',
+      locationId: 'lake',
+      role: 'front-desk',
+      templateId: 'fd-lake',
+      start: '15:00',
+      end: '23:00',
+      source: 'manual',
+      tags: [],
+    },
+  );
+  const put = await call(
+    'PUT',
+    '/api/state',
+    { state: edited, baseRevision: view.json.revision },
+    lead,
+  );
+  assert.equal(put.status, 200);
+  assert.deepEqual(
+    put.json.conflicts.map((item: { employeeId: string }) => item.employeeId),
+    ['sam'],
+  );
+  // The manager is handed the rota as saved, without the refused shift.
+  assert.deepEqual(
+    put.json.state.plans[week].assignments.map((item: { id: string }) => item.id).sort(),
+    ['sam-lake-evening'],
+  );
+  // The clash is gone, the non-overlapping evening shift is kept.
+  const after = (await call('GET', '/api/state', undefined, ownerToken)).json.state.plans[week];
+  assert.deepEqual(
+    after.assignments.map((item: { id: string }) => item.id).sort(),
+    ['sam-harbor', 'sam-lake-evening'],
+  );
+});

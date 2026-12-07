@@ -26,6 +26,7 @@ import { hotelStatus, isHotelPublished } from '../lib/publish';
 import LaborSaverPanel from './LaborSaverPanel';
 import HousekeepingPanel from './HousekeepingPanel';
 import {
+  addDays,
   decimalHours,
   formatTime,
   hoursLabel,
@@ -481,6 +482,16 @@ export default function ScheduleView({
     }
   }
 
+  function rebuildFromLastWeek() {
+    if (
+      window.confirm(
+        "Rebuild this week from last week's rota? Every shift in this week is replaced: last week's team is copied forward, then any open shifts are filled.",
+      )
+    ) {
+      actions.rebuildFromPreviousWeek(weekStart);
+    }
+  }
+
   function dismissGuide() {
     try {
       localStorage.setItem('schedulemaster.help', 'done');
@@ -828,6 +839,15 @@ export default function ScheduleView({
             <span className="viewing-label">{t(lang, 'viewing')}</span>
             {viewName}
           </span>
+          {state.plans[addDays(weekStart, -7)] && (
+            <button
+              className="btn ghost auto-fill-week"
+              onClick={rebuildFromLastWeek}
+              title="Replace this week with a fresh rota seeded from last week's shifts"
+            >
+              Rebuild from last week
+            </button>
+          )}
           <button
             className="btn primary auto-fill-week"
             onClick={autoFillWeek}

@@ -430,6 +430,28 @@ function scopeState(state, scope) {
   };
 }
 
+function clockMinutes(value) {
+  const [hours, minutes] = String(value || '').split(':').map(Number);
+  if (!Number.isFinite(hours) || !Number.isFinite(minutes)) return null;
+  return hours * 60 + minutes;
+}
+
+/** A shift as one absolute minute span, so overnight work compares cleanly. */
+function assignmentSpan(item) {
+  const startMin = clockMinutes(item.start);
+  let endMin = clockMinutes(item.end);
+  if (startMin == null || endMin == null) return null;
+  if (endMin <= startMin) endMin += 24 * 60;
+  const day = Date.parse(`${item.date}T00:00:00Z`);
+  if (Number.isNaN(day)) return null;
+  const base = day / 60000;
+  return { start: base + startMin, end: base + endMin };
+}
+
+function spansOverlap(a, b) {
+  return a.start < b.end && a.end > b.start;
+}
+
 /**
  * Put a limited manager's edited view back into the full schedule. Anything at
  * hotels outside their list is taken from the saved copy, so they cannot change
@@ -437,6 +459,8 @@ function scopeState(state, scope) {
  */
 function mergeScopedState(full, incoming, scope) {
   const out = { ...full };
+  // Shifts refused because a shared team member is already booked elsewhere.
+  const conflicts = [];
 
   const incomingLocations = new Map((incoming.locations || []).map((item) => [item.id, item]));
   out.locations = full.locations.map((location) => {
@@ -534,10 +558,35 @@ function mergeScopedState(full, incoming, scope) {
     const edited = incoming.plans?.[week];
     if (!saved && !edited) continue;
     const outside = (saved?.assignments || []).filter((item) => !scope.has(item.locationId));
+    // Shifts at hotels this manager cannot see. A shared team member may already
+    // be working one of them, so those times are busy even though they are hidden.
+    const outsideSpans = new Map();
+    for (const item of outside) {
+      const span = assignmentSpan(item);
+      if (!span) continue;
+      const list = outsideSpans.get(item.employeeId) || [];
+      list.push(span);
+      outsideSpans.set(item.employeeId, list);
+    }
     // Their own hotels' shifts, never handed to someone from a hotel they can't see.
-    const inside = (edited?.assignments || []).filter(
-      (item) => scope.has(item.locationId) && !hiddenAfter.has(item.employeeId),
-    );
+    const inside = [];
+    for (const item of edited?.assignments || []) {
+      if (!scope.has(item.locationId) || hiddenAfter.has(item.employeeId)) continue;
+      const span = assignmentSpan(item);
+      // Refuse a double-booking: shared staff already have a shift at another
+      // hotel at this time. Dropping it here is the only place the whole rota is
+      // visible, so the manager's edited view cannot know on its own.
+      if (span && (outsideSpans.get(item.employeeId) || []).some((other) => spansOverlap(other, span))) {
+        conflicts.push({
+          employeeId: item.employeeId,
+          date: item.date,
+          start: item.start,
+          end: item.end,
+        });
+        continue;
+      }
+      inside.push(item);
+    }
     const meta = edited || saved;
     const overrides = {};
     const dates = new Set([
@@ -577,7 +626,7 @@ function mergeScopedState(full, incoming, scope) {
     plans[week] = plan;
   }
   out.plans = plans;
-  return out;
+  return { state: out, conflicts };
 }
 
 function publicManager(row, state) {
@@ -1418,7 +1467,8 @@ app.put('/api/state', requireManager, async (req, res, next) => {
         });
       }
       const merged = mergeScopedState(current.state, req.body.state, scope);
-      return saveStateUnlocked(merged, req.body?.baseRevision, actor);
+      const saved = saveStateUnlocked(merged.state, req.body?.baseRevision, actor);
+      return { ...saved, conflicts: merged.conflicts, mergedState: merged.state };
     });
     if (result.conflict) {
       return res.status(409).json({
@@ -1426,6 +1476,17 @@ app.put('/api/state', requireManager, async (req, res, next) => {
         state: scopeState(result.state, scope),
         revision: result.revision,
       });
+    }
+    if (result.conflicts?.length) {
+      // Hand back the rota as it was actually saved, so the screen does not keep
+      // showing a shift that was refused.
+      res.json({
+        ok: true,
+        revision: result.revision,
+        conflicts: result.conflicts,
+        state: scopeState(result.mergedState, scope),
+      });
+      return;
     }
     res.json({ ok: true, revision: result.revision });
   } catch (error) {

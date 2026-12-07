@@ -206,3 +206,42 @@ test('the most-days-in-a-row rule counts days worked at the end of last week', (
   const sunday = week.find((a) => a.date === WEEK2);
   assert.equal(sunday?.employeeId, 'ben', 'Ann would be on a sixth day in a row');
 });
+
+test('a training shift stays a training shift when next week is seeded', () => {
+  const state = hotel([staff('ann'), staff('ben')], [template('fd')]);
+  const shift = (
+    id: string,
+    employeeId: string,
+    tags: Assignment['tags'],
+    note?: string,
+  ): Assignment => ({
+    id,
+    date: '2026-12-07',
+    employeeId,
+    locationId: 'hotel',
+    role: 'front-desk',
+    templateId: 'fd',
+    start: '07:00',
+    end: '15:00',
+    source: 'published',
+    tags,
+    note,
+  });
+  state.plans[WEEK1] = {
+    weekStart: WEEK1,
+    status: 'published',
+    assignments: [
+      shift('a1', 'ann', []),
+      shift('a2', 'ben', ['training'], 'Training alongside ann'),
+    ],
+    generatedAt: '',
+  };
+  const next = generateSchedule(state, WEEK2, undefined, { previousWeekPlan: state.plans[WEEK1] });
+  const trainee = next.find((a) => a.employeeId === 'ben');
+  assert.ok(trainee, JSON.stringify(next));
+  assert.deepEqual(trainee.tags, ['training'], 'the trainee is not turned into ordinary cover');
+  assert.equal(trainee.note, 'Training alongside ann');
+  const trainer = next.find((a) => a.employeeId === 'ann');
+  assert.ok(trainer, 'the shift being trained on is still carried');
+  assert.deepEqual(trainer.tags, []);
+});

@@ -741,7 +741,14 @@ export function generateSchedule(
   // below then tops up whatever is left open.
   const previousWeekPlan = options?.previousWeekPlan;
   if (!previous && previousWeekPlan) {
-    for (const a of previousWeekPlan.assignments) {
+    // Ordinary shifts first: a training shift shadows one of them, and that is
+    // easier to read in the pool once the shift it sits on is already carried.
+    const carried = [...previousWeekPlan.assignments].sort(
+      (a, b) =>
+        Number((a.tags || []).includes('training')) - Number((b.tags || []).includes('training')),
+    );
+    for (const a of carried) {
+      const training = (a.tags || []).includes('training');
       const emp = state.employees.find((e) => e.id === a.employeeId);
       if (!emp) continue;
       const newDate = addDays(a.date, 7);
@@ -766,14 +773,15 @@ export function generateSchedule(
       // Never carry someone past their weekly maximum.
       if (weeklyMinutes(pool, emp.id) + (e - s) > emp.maxHours * 60) continue;
       // The copy is a fresh draft: Regenerate may rebalance it, and last week's
-      // overtime / extension / trade flags do not apply to this week.
+      // overtime / extension / trade flags do not apply to this week. Training is
+      // the exception: it stays a training shift rather than becoming normal cover.
       const shifted: Assignment = {
         ...a,
         id: uid('asg'),
         date: newDate,
         source: 'auto',
-        tags: [],
-        note: undefined,
+        tags: training ? ['training'] : [],
+        note: training ? a.note : undefined,
       };
       pool.push(itemFromAssignment(shifted));
     }
