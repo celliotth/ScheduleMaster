@@ -315,3 +315,42 @@ test('a manager limited to one hotel only sees and changes that hotel', async ()
     activity.json.items.every((item: { summary: string }) => !item.summary.includes('bob Person')),
   );
 });
+
+test('each hotel can be published on its own, and limited managers only publish theirs', async () => {
+  const current = await call('GET', '/api/state', undefined, ownerToken);
+  const state = current.json.state;
+  // Ann works at Lakeside, Bob at Harbor (set up by the previous test).
+  const plan = state.plans[week];
+  plan.assignments = [
+    { id: 'p-lake', date: week, employeeId: 'ann', locationId: 'lake', role: 'front-desk', templateId: 'fd-lake', start: '07:00', end: '15:00', source: 'published', tags: [] },
+    { id: 'p-harbor', date: week, employeeId: 'bob', locationId: 'harbor', role: 'front-desk', templateId: 'fd-harbor', start: '07:00', end: '15:00', source: 'auto', tags: [] },
+  ];
+  plan.status = 'review';
+  plan.locationStatus = { lake: { status: 'published', publishedAt: new Date().toISOString() }, harbor: { status: 'review' } };
+  const saved = await call('PUT', '/api/state', { state, baseRevision: current.json.revision }, ownerToken);
+  assert.equal(saved.status, 200);
+
+  const cycles = (await call('GET', '/api/access/cycles', undefined, ownerToken)).json.cycles;
+  const tokenFor = (id: string) => cycles.find((c: { locationId: string }) => c.locationId === id).token;
+  await call('POST', '/api/access/employee/ann/pin', { pin: '1111' }, ownerToken);
+  await call('POST', '/api/access/employee/bob/pin', { pin: '2222' }, ownerToken);
+  const ann = await call('POST', '/api/staff/login', { token: tokenFor('lake'), employeeId: 'ann', pin: '1111' });
+  const bob = await call('POST', '/api/staff/login', { token: tokenFor('harbor'), employeeId: 'bob', pin: '2222' });
+  const annMe = await call('GET', '/api/staff/me', undefined, ann.json.token);
+  const bobMe = await call('GET', '/api/staff/me', undefined, bob.json.token);
+  assert.deepEqual(annMe.json.assignments.map((a: { id: string }) => a.id), ['p-lake']);
+  assert.deepEqual(bobMe.json.assignments, [], 'Harbor is not published yet');
+
+  // The Lakeside-only manager tries to publish Harbor too: only Lakeside is theirs.
+  const lead = (await call('POST', '/api/auth/login', { email: 'lake@example.com', password: 'lake-password' })).json.token;
+  const view = await call('GET', '/api/state', undefined, lead);
+  const edited = structuredClone(view.json.state);
+  edited.plans[week].status = 'published';
+  edited.plans[week].locationStatus = { lake: { status: 'published' }, harbor: { status: 'published' } };
+  const put = await call('PUT', '/api/state', { state: edited, baseRevision: view.json.revision }, lead);
+  assert.equal(put.status, 200);
+  const after = (await call('GET', '/api/state', undefined, ownerToken)).json.state.plans[week];
+  assert.equal(after.locationStatus.harbor.status, 'review');
+  assert.equal(after.locationStatus.lake.status, 'published');
+  assert.equal(after.status, 'review');
+});

@@ -127,3 +127,13 @@
     margin-left: 0;
   }
 }
+
+/* "Approve & publish" picker when there are several hotels. */
+.publish-picker {
+  font-family: inherit;
+  padding-right: 28px;
+}
+.publish-picker option {
+  background: var(--panel);
+  color: var(--ink);
+}

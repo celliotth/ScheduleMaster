@@ -12,6 +12,7 @@ import AccessView from './components/AccessView';
 import TradesView from './components/TradesView';
 import ActivityView from './components/ActivityView';
 import { ruleIssues } from './lib/rules';
+import { isHotelPublished, publishedHotels } from './lib/publish';
 import { LANGUAGES, languageFrom } from './lib/i18n';
 import type { Language } from './types';
 import './shell.css';
@@ -102,9 +103,16 @@ export default function App() {
     [plan, state, weekStart],
   );
 
-  function handlePublish() {
+  /** Publish every hotel, or only the hotels listed. */
+  function handlePublish(locationIds?: string[]) {
     if (!plan) return;
-    const doubleBooked = ruleConflicts.filter((issue) => issue.rule === 'overlap');
+    const chosen = new Set(locationIds?.length ? locationIds : state.locations.map((l) => l.id));
+    const locationOf = new Map(plan.assignments.map((a) => [a.id, a.locationId]));
+    const conflictsHere = ruleConflicts.filter((issue) =>
+      chosen.has(locationOf.get(issue.assignmentId) || ''),
+    );
+    const gapsHere = gaps.filter((gap) => chosen.has(gap.locationId));
+    const doubleBooked = conflictsHere.filter((issue) => issue.rule === 'overlap');
     const ignored =
       localStorage.getItem(`schedulemaster.ignoredConflicts.${weekStart}`) === '1';
     if (doubleBooked.length && !ignored) {
@@ -115,22 +123,24 @@ export default function App() {
       return;
     }
     const warnings: string[] = [];
-    if (gaps.length) {
+    if (gapsHere.length) {
       warnings.push(
-        `${gaps.length} shift${gaps.length === 1 ? '' : 's'} still need coverage.`,
+        `${gapsHere.length} shift${gapsHere.length === 1 ? '' : 's'} still need coverage.`,
       );
     }
-    if (ruleConflicts.length) {
+    if (conflictsHere.length) {
       warnings.push(
-        `${ruleConflicts.length} shift${ruleConflicts.length === 1 ? '' : 's'} break a scheduling rule.`,
+        `${conflictsHere.length} shift${conflictsHere.length === 1 ? '' : 's'} break a scheduling rule.`,
       );
     }
     if (warnings.length) {
       const ok = window.confirm(`${warnings.join(' ')} Publish this schedule anyway?`);
       if (!ok) return;
     }
-    actions.publish(weekStart);
+    actions.publish(weekStart, locationIds);
   }
+
+  const sentHotels = plan ? publishedHotels(plan, state.locations).length : 0;
 
   function handlePrint() {
     if (tab !== 'schedule') {
@@ -204,7 +214,11 @@ export default function App() {
           {plan && (
             <span className={`pill ${plan.status}`}>
               <span className="pill-dot" />
-              {plan.status === 'published' ? 'Published' : 'Needs approval'}
+              {plan.status === 'published'
+                ? 'Published'
+                : sentHotels > 0
+                  ? `Published ${sentHotels} of ${state.locations.length} hotels`
+                  : 'Needs approval'}
             </span>
           )}
           <button
@@ -214,9 +228,34 @@ export default function App() {
           >
             Auto-fill
           </button>
-          <button className="btn primary" onClick={handlePublish}>
-            Approve &amp; publish
-          </button>
+          {state.locations.length > 1 ? (
+            // Several hotels: publish them all at once, or one at a time.
+            <select
+              className="btn primary publish-picker"
+              value=""
+              aria-label="Approve and publish"
+              onChange={(event) => {
+                const choice = event.target.value;
+                if (!choice) return;
+                handlePublish(choice === 'all' ? undefined : [choice]);
+              }}
+            >
+              <option value="" disabled>
+                Approve &amp; publish…
+              </option>
+              <option value="all">All hotels</option>
+              {state.locations.map((location) => (
+                <option key={location.id} value={location.id}>
+                  {location.name}
+                  {isHotelPublished(plan, location.id) ? ' (published)' : ''}
+                </option>
+              ))}
+            </select>
+          ) : (
+            <button className="btn primary" onClick={() => handlePublish()}>
+              Approve &amp; publish
+            </button>
+          )}
           <label className="lang-picker no-print">
             <span>Language</span>
             <select

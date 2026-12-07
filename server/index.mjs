@@ -212,6 +212,16 @@ function addDays(date, days) {
   return d.toISOString().slice(0, 10);
 }
 
+/** One hotel's status for a week; older saves only have the overall status. */
+function hotelStatus(plan, locationId) {
+  if (!plan) return 'draft';
+  return plan.locationStatus?.[locationId]?.status ?? plan.status;
+}
+
+function hotelPublished(plan, locationId) {
+  return hotelStatus(plan, locationId) === 'published';
+}
+
 /** 0 = Sunday (the app's default), 1 = Monday: the hotel's own rota week. */
 function weekStartsOnOf(state) {
   return state?.locations?.[0]?.weekStartsOn === 1 ? 1 : 0;
@@ -379,10 +389,25 @@ function scopeState(state, scope) {
       );
       if (Object.keys(kept).length) overrides[date] = kept;
     }
+    // Their view of the week's status covers only their hotels.
+    const mine = (state.locations || []).filter((location) => scope.has(location.id));
+    const locationStatus = Object.fromEntries(
+      mine.map((location) => [
+        location.id,
+        plan.locationStatus?.[location.id] ?? { status: plan.status },
+      ]),
+    );
     plans[week] = {
       ...plan,
       assignments: (plan.assignments || []).filter((assignment) => scope.has(assignment.locationId)),
       ...(plan.overrides ? { overrides } : {}),
+      locationStatus,
+      status:
+        mine.length > 0 && mine.every((location) => locationStatus[location.id].status === 'published')
+          ? 'published'
+          : plan.status === 'draft'
+            ? 'draft'
+            : 'review',
     };
   }
   return {
@@ -531,6 +556,22 @@ function mergeScopedState(full, incoming, scope) {
       if (Object.keys(kept).length) overrides[date] = kept;
     }
     const plan = { ...meta, weekStart: week, assignments: [...outside, ...inside] };
+    // Publishing is per hotel: their hotels follow the edit, every other hotel
+    // keeps its saved status, so they can only publish or reopen their own.
+    const locationStatus = {};
+    for (const location of full.locations) {
+      const source = scope.has(location.id) && edited ? edited : saved;
+      const status = source ? hotelStatus(source, location.id) : 'review';
+      const publishedAt =
+        source?.locationStatus?.[location.id]?.publishedAt ||
+        (status === 'published' ? source?.publishedAt : undefined);
+      locationStatus[location.id] = publishedAt ? { status, publishedAt } : { status };
+    }
+    plan.locationStatus = locationStatus;
+    const allPublished =
+      full.locations.length > 0 &&
+      full.locations.every((location) => locationStatus[location.id].status === 'published');
+    plan.status = allPublished ? 'published' : 'review';
     if (saved?.overrides || edited?.overrides) plan.overrides = overrides;
     else delete plan.overrides;
     plans[week] = plan;
@@ -793,25 +834,37 @@ function stateChangeEntries(before, after) {
         [...(oldPlan?.assignments || []), ...(newPlan.assignments || [])].map((item) => item.locationId),
       ),
     ];
-    if (oldPlan?.status === 'published' && newPlan.status !== 'published') {
-      entries.push({
-        action: 'published-reopen',
-        weekStart: week,
-        locationIds: weekLocations,
-        summary: `Reopened the published rota for the week of ${week} for changes.`,
-      });
-    }
-    if (newPlan.status === 'published' && oldPlan?.status !== 'published') {
-      entries.push({
-        action: 'publish',
-        weekStart: week,
-        locationIds: weekLocations,
-        summary: `Published the rota for the week of ${week} — ${newPlan.assignments.length} shifts.`,
-      });
+    // Each hotel can be published on its own, so publishing is logged per hotel.
+    const hotelIds = [
+      ...new Set([...(after.locations || []).map((item) => item.id), ...weekLocations]),
+    ];
+    const hotelName = (id) => (after.locations || []).find((item) => item.id === id)?.name || 'a hotel';
+    for (const locationId of hotelIds) {
+      const was = oldPlan ? hotelStatus(oldPlan, locationId) === 'published' : false;
+      const now = hotelStatus(newPlan, locationId) === 'published';
+      const label = hotelIds.length > 1 ? ` at ${hotelName(locationId)}` : '';
+      if (was && !now) {
+        entries.push({
+          action: 'published-reopen',
+          weekStart: week,
+          locationIds: [locationId],
+          summary: `Reopened the published rota${label} for the week of ${week} for changes.`,
+        });
+      }
+      if (now && !was) {
+        const count = (newPlan.assignments || []).filter((item) => item.locationId === locationId).length;
+        entries.push({
+          action: 'publish',
+          weekStart: week,
+          locationIds: [locationId],
+          summary: `Published the rota${label} for the week of ${week} — ${count} shifts.`,
+        });
+      }
     }
     // Shift-by-shift changes are logged per hotel, naming only that hotel's people.
-    const logEdits = (suffix) => {
+    const logEdits = (suffix, shouldLog) => {
       for (const locationId of weekLocations) {
+        if (!shouldLog(locationId)) continue;
         const changes = diffAssignments(
           before,
           after,
@@ -832,12 +885,23 @@ function stateChangeEntries(before, after) {
         });
       }
     };
-    if (newPlan.status === 'published' && oldPlan?.status === 'published') logEdits('');
+    const publishedIn = (plan, id) => Boolean(plan) && hotelStatus(plan, id) === 'published';
+    logEdits('', (id) => publishedIn(newPlan, id) && publishedIn(oldPlan, id));
     // Editing a published rota reopens it for approval. Keep recording the
     // individual shift changes while it sits in review, so the paper trail is
     // never just "reopened" with no detail.
-    if (oldPlan && newPlan.status !== 'published' && (oldPlan.publishedAt || newPlan.publishedAt)) {
-      logEdits(' (now reopened for approval)');
+    if (oldPlan) {
+      logEdits(
+        ' (now reopened for approval)',
+        (id) =>
+          !publishedIn(newPlan, id) &&
+          Boolean(
+            oldPlan.locationStatus?.[id]?.publishedAt ||
+              newPlan.locationStatus?.[id]?.publishedAt ||
+              oldPlan.publishedAt ||
+              newPlan.publishedAt,
+          ),
+      );
     }
   }
 
@@ -1480,9 +1544,11 @@ function buildStaffPayload(state, employee, settings) {
 
   for (const weekStart of weekStarts) {
     const plan = state.plans[weekStart];
-    if (!plan || plan.status !== 'published') continue;
+    if (!plan) continue;
     for (const assignment of plan.assignments) {
       if (!locationIds.has(assignment.locationId)) continue;
+      // Only hotels whose rota has been published are shown to staff.
+      if (!hotelPublished(plan, assignment.locationId)) continue;
       const template = templates.get(assignment.templateId);
       const location = locationById.get(assignment.locationId);
       const base = {
@@ -1544,7 +1610,7 @@ function buildStaffPayload(state, employee, settings) {
     currentWeek,
     weeks: weekStarts.map((weekStart) => ({
       weekStart,
-      published: Boolean(state.plans[weekStart] && state.plans[weekStart].status === 'published'),
+      published: employee.locationIds.some((id) => hotelPublished(state.plans[weekStart], id)),
     })),
     assignments: own.sort((a, b) =>
       a.date === b.date ? a.start.localeCompare(b.start) : a.date.localeCompare(b.date),
@@ -1902,9 +1968,11 @@ app.post('/api/staff/trades', requireStaff, async (req, res, next) => {
       let week = '';
       let assignment = null;
       for (const [key, plan] of Object.entries(state.plans)) {
-        if (plan.status !== 'published') continue;
         const match = plan.assignments.find(
-          (item) => item.id === assignmentId && item.employeeId === employee.id,
+          (item) =>
+            item.id === assignmentId &&
+            item.employeeId === employee.id &&
+            hotelPublished(plan, item.locationId),
         );
         if (match) {
           week = key;
@@ -2113,7 +2181,12 @@ app.post('/api/trade/:token/claim', async (req, res, next) => {
       }
       const plan = state.plans[row.week_start];
       const assignment = plan?.assignments.find((item) => item.id === row.assignment_id);
-      if (!plan || plan.status !== 'published' || !assignment || assignment.employeeId !== row.employee_id) {
+      if (
+        !plan ||
+        !assignment ||
+        !hotelPublished(plan, assignment.locationId) ||
+        assignment.employeeId !== row.employee_id
+      ) {
         db.prepare("UPDATE trades SET status = 'expired', cancelled_at = ? WHERE id = ?").run(
           nowIso(),
           row.id,
@@ -2126,8 +2199,10 @@ app.post('/api/trade/:token/claim', async (req, res, next) => {
       // Check every published week, so an overnight shift on the last night of
       // the week before is caught too.
       const theirShifts = Object.values(state.plans)
-        .filter((item) => item && item.status === 'published')
-        .flatMap((item) => item.assignments || [])
+        .filter(Boolean)
+        .flatMap((item) =>
+          (item.assignments || []).filter((shift) => hotelPublished(item, shift.locationId)),
+        )
         .filter((item) => item.employeeId === claimer.id);
       if (theirShifts.some((item) => shiftsOverlap(item, row))) {
         throw Object.assign(new Error('You already have a shift at that time.'), { status: 409 });
@@ -2602,7 +2677,10 @@ app.get('/api/access', requireManager, (req, res) => {
     ready: true,
     weekStart,
     weekEnd,
-    published: Boolean(plan && plan.status === 'published'),
+    // Published for at least one of the hotels this manager looks after.
+    published: state.locations
+      .filter((location) => !scope || scope.has(location.id))
+      .some((location) => hotelPublished(plan, location.id)),
     cycles,
     staff,
     settings: getSettings(),
