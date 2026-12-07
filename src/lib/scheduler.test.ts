@@ -175,3 +175,34 @@ test('a manager still covers a shift nobody on the team can take', () => {
   assert.equal(week.length, 2);
   assert.equal(managerShifts(week).length, 1);
 });
+
+test('the most-days-in-a-row rule counts days worked at the end of last week', () => {
+  const state = hotel(
+    [staff('ann', { maxHours: 60 }), staff('ben', { targetHours: 8, maxHours: 60 })],
+    [template('fd', { weekdays: [0, 1, 2, 3, 4, 5, 6] })],
+  );
+  state.rules = { ...state.rules, maxConsecutiveDays: { enabled: true, days: 5 } };
+  // Ann worked Tuesday to Saturday last week: five days in a row.
+  state.plans[WEEK1] = {
+    weekStart: WEEK1,
+    status: 'published',
+    assignments: ['2026-12-08', '2026-12-09', '2026-12-10', '2026-12-11', '2026-12-12'].map(
+      (date, index) => ({
+        id: `p${index}`,
+        date,
+        employeeId: 'ann',
+        locationId: 'hotel',
+        role: 'front-desk' as const,
+        templateId: 'fd',
+        start: '07:00',
+        end: '15:00',
+        source: 'published' as const,
+        tags: [],
+      }),
+    ),
+    generatedAt: '',
+  };
+  const week = generateSchedule(state, WEEK2);
+  const sunday = week.find((a) => a.date === WEEK2);
+  assert.equal(sunday?.employeeId, 'ben', 'Ann would be on a sixth day in a row');
+});

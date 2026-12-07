@@ -161,6 +161,26 @@ app.use((req, res, next) => {
   next();
 });
 
+// Sign-in cookies are SameSite=None on https (for embedded previews), so a
+// different website could otherwise make a signed-in browser send changes here.
+// Browsers always send Origin on such requests: refuse ones from another site.
+app.use((req, res, next) => {
+  if (['GET', 'HEAD', 'OPTIONS'].includes(req.method) || !req.path.startsWith('/api/')) return next();
+  const origin = req.headers.origin;
+  if (!origin) return next();
+  let originHost = '';
+  try {
+    originHost = new URL(origin).host;
+  } catch {
+    originHost = '';
+  }
+  const hosts = [req.headers.host, ...String(req.headers['x-forwarded-host'] || '').split(',')]
+    .map((host) => String(host || '').trim())
+    .filter(Boolean);
+  if (originHost && hosts.includes(originHost)) return next();
+  return res.status(403).json({ error: 'That request came from another website and was blocked.' });
+});
+
 /* ------------------------------------------------------------------ */
 /* small helpers                                                       */
 /* ------------------------------------------------------------------ */
@@ -175,8 +195,13 @@ function dateOnly(value) {
   return typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value);
 }
 
+// The hotel's calendar day, in the server's local time zone (set TZ to the
+// hotel's zone when hosting elsewhere). UTC would roll over to "tomorrow" in
+// the evening for US hotels.
 function todayIso() {
-  return new Date().toISOString().slice(0, 10);
+  const d = new Date();
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 }
 
 function addDays(date, days) {
@@ -185,9 +210,15 @@ function addDays(date, days) {
   return d.toISOString().slice(0, 10);
 }
 
-function startOfWeek(date) {
+/** 0 = Sunday (the app's default), 1 = Monday: the hotel's own rota week. */
+function weekStartsOnOf(state) {
+  return state?.locations?.[0]?.weekStartsOn === 1 ? 1 : 0;
+}
+
+/** Start of the rota week holding `date`. Must match the manager app's keys. */
+function startOfWeek(date, weekStartsOn = 0) {
   const d = new Date(`${date}T12:00:00.000Z`);
-  const shift = (d.getUTCDay() + 6) % 7;
+  const shift = (d.getUTCDay() - weekStartsOn + 7) % 7;
   d.setUTCDate(d.getUTCDate() - shift);
   return d.toISOString().slice(0, 10);
 }
@@ -202,8 +233,9 @@ function endOfDatePlusDays(date, days) {
   return d.toISOString();
 }
 
-function normaliseWeek(value) {
-  return dateOnly(value) ? startOfWeek(value) : startOfWeek(todayIso());
+function normaliseWeek(value, state) {
+  const weekStartsOn = weekStartsOnOf(state);
+  return startOfWeek(dateOnly(value) ? value : todayIso(), weekStartsOn);
 }
 
 function displayName(name) {
@@ -296,6 +328,11 @@ function managerLocationIds(row) {
   } catch {
     return [];
   }
+}
+
+/** Managers with no hotel list are owner-level and can manage other managers. */
+function managesAllHotels(row) {
+  return managerLocationIds(row).length === 0;
 }
 
 function publicManager(row, state) {
@@ -835,7 +872,8 @@ function saveSettings(next) {
   return getSettings();
 }
 
-function recordCheckin(employeeId, weekStart = startOfWeek(todayIso())) {
+function recordCheckin(employeeId, state) {
+  const weekStart = startOfWeek(todayIso(), weekStartsOnOf(state));
   const now = nowIso();
   db.prepare(
     `INSERT INTO checkins (employee_id, week_start, first_seen_at, last_seen_at)
@@ -1118,7 +1156,7 @@ app.post('/api/staff/login', (req, res) => {
     });
   }
   const sessionToken = createSession('staff', employeeId, staffSessionDays, req, res, extendedUntil);
-  recordCheckin(employeeId);
+  recordCheckin(employeeId, state);
   res.json({
     ok: true,
     token: sessionToken,
@@ -1143,7 +1181,7 @@ app.post('/api/staff/logout', (req, res) => {
 /* ------------------------------------------------------------------ */
 
 function buildStaffPayload(state, employee, settings) {
-  const currentWeek = startOfWeek(todayIso());
+  const currentWeek = startOfWeek(todayIso(), weekStartsOnOf(state));
   const weekStarts = [0, 1, 2, 3].map((offset) => addDays(currentWeek, offset * 7));
   const locationIds = new Set(employee.locationIds);
   const locations = state.locations.filter((location) => locationIds.has(location.id));
@@ -1251,13 +1289,14 @@ app.get('/api/staff/me', requireStaff, (req, res) => {
   if (!state) return res.status(404).json({ error: 'The schedule is not set up yet.' });
   const employee = state.employees.find((item) => item.id === req.employee.id);
   if (!employee) return res.status(401).json({ error: 'Your staff record is no longer active.' });
-  recordCheckin(employee.id);
+  recordCheckin(employee.id, state);
   res.json(buildStaffPayload(state, employee, getSettings()));
 });
 
 app.post('/api/staff/checkin', requireStaff, (req, res) => {
-  recordCheckin(req.employee.id);
-  res.json({ ok: true, weekStart: startOfWeek(todayIso()) });
+  const { state } = readState();
+  recordCheckin(req.employee.id, state);
+  res.json({ ok: true, weekStart: startOfWeek(todayIso(), weekStartsOnOf(state)) });
 });
 
 app.post('/api/staff/language', requireStaff, async (req, res, next) => {
@@ -1290,7 +1329,7 @@ app.post('/api/staff/language', requireStaff, async (req, res, next) => {
 });
 
 app.post('/api/staff/ack', requireStaff, (req, res) => {
-  const weekStart = normaliseWeek(req.body?.weekStart);
+  const weekStart = normaliseWeek(req.body?.weekStart, readState().state);
   db.prepare(
     `INSERT INTO acknowledgements (employee_id, week_start, at) VALUES (?, ?, ?)
      ON CONFLICT(employee_id, week_start) DO UPDATE SET at = excluded.at`,
@@ -1515,12 +1554,25 @@ function minutesOf(time) {
   return (Number(hour) || 0) * 60 + (Number(minute) || 0);
 }
 
-function timesOverlap(aStart, aEnd, bStart, bEnd) {
-  const a1 = minutesOf(aStart);
-  const a2 = minutesOf(aEnd);
-  const b1 = minutesOf(bStart);
-  const b2 = minutesOf(bEnd);
+/** A shift as absolute minutes; a finish before the start runs past midnight. */
+function shiftSpan(date, start, end) {
+  const day = Math.round(new Date(`${date}T00:00:00.000Z`).getTime() / 60000);
+  const from = day + minutesOf(start);
+  let to = day + minutesOf(end);
+  if (to <= from) to += 24 * 60;
+  return [from, to];
+}
+
+/** True when two shifts overlap, including an overnight shift running into the next day. */
+function shiftsOverlap(a, b) {
+  const [a1, a2] = shiftSpan(a.date, a.start, a.end);
+  const [b1, b2] = shiftSpan(b.date, b.start, b.end);
   return a1 < b2 && b1 < a2;
+}
+
+function shiftMinutes(item) {
+  const [from, to] = shiftSpan(item.date, item.start, item.end);
+  return to - from;
 }
 
 app.get('/api/staff/trades', requireStaff, (req, res) => {
@@ -1766,6 +1818,9 @@ app.post('/api/trade/:token/claim', async (req, res, next) => {
       if (onLeave) {
         throw Object.assign(new Error('You are on approved leave that day.'), { status: 400 });
       }
+      if (claimer.terminationDate && row.date > claimer.terminationDate) {
+        throw Object.assign(new Error('You are not on the rota on that date.'), { status: 400 });
+      }
       const plan = state.plans[row.week_start];
       const assignment = plan?.assignments.find((item) => item.id === row.assignment_id);
       if (!plan || plan.status !== 'published' || !assignment || assignment.employeeId !== row.employee_id) {
@@ -1778,14 +1833,25 @@ app.post('/api/trade/:token/claim', async (req, res, next) => {
           { status: 409 },
         );
       }
-      const clash = plan.assignments.some(
-        (item) =>
-          item.employeeId === claimer.id &&
-          item.date === row.date &&
-          timesOverlap(item.start, item.end, row.start, row.end),
-      );
-      if (clash) {
+      // Check every published week, so an overnight shift on the last night of
+      // the week before is caught too.
+      const theirShifts = Object.values(state.plans)
+        .filter((item) => item && item.status === 'published')
+        .flatMap((item) => item.assignments || [])
+        .filter((item) => item.employeeId === claimer.id);
+      if (theirShifts.some((item) => shiftsOverlap(item, row))) {
         throw Object.assign(new Error('You already have a shift at that time.'), { status: 409 });
+      }
+      // Picking up a shift must not push someone past their weekly maximum.
+      const weekMinutes = plan.assignments
+        .filter((item) => item.employeeId === claimer.id)
+        .reduce((sum, item) => sum + shiftMinutes(item), 0);
+      const maxHours = Number(claimer.maxHours);
+      if (Number.isFinite(maxHours) && maxHours > 0 && weekMinutes + shiftMinutes(row) > maxHours * 60) {
+        throw Object.assign(
+          new Error('Taking this shift would put you over your weekly hours. Ask your manager.'),
+          { status: 409 },
+        );
       }
 
       const poster = state.employees.find((item) => item.id === row.employee_id);
@@ -1949,6 +2015,10 @@ app.get('/api/managers', requireManager, (req, res) => {
 
 app.post('/api/managers', requireManager, (req, res, next) => {
   try {
+    // A manager limited to some hotels must not be able to mint an all-hotel account.
+    if (!managesAllHotels(req.manager)) {
+      return res.status(403).json({ error: 'Only an all-hotels manager can add manager accounts.' });
+    }
     const name = String(req.body?.name || '').trim();
     const email = String(req.body?.email || '').trim().toLowerCase();
     const password = String(req.body?.password || '');
@@ -1987,6 +2057,17 @@ app.patch('/api/managers/:id', requireManager, (req, res, next) => {
   try {
     const row = db.prepare('SELECT * FROM managers WHERE id = ?').get(String(req.params.id));
     if (!row) return res.status(404).json({ error: 'That manager account was not found.' });
+    // A hotel-limited manager may only change their own name or password, never
+    // someone else's account (that would let them take over the owner's login),
+    // nor widen their own hotels.
+    if (!managesAllHotels(req.manager)) {
+      if (row.id !== req.manager.id) {
+        return res.status(403).json({ error: 'Only an all-hotels manager can change other manager accounts.' });
+      }
+      if (req.body?.locationIds !== undefined || req.body?.active !== undefined) {
+        return res.status(403).json({ error: 'Ask an all-hotels manager to change your hotels.' });
+      }
+    }
     const active =
       req.body?.active === undefined ? row.active !== 0 : Boolean(req.body.active);
     if (!active && row.id === req.manager.id) {
@@ -2009,6 +2090,16 @@ app.patch('/api/managers/:id', requireManager, (req, res, next) => {
     const password = String(req.body?.password || '');
     if (password && password.length < 8) {
       return res.status(400).json({ error: 'Use a password of at least 8 characters.' });
+    }
+    // Keep at least one active all-hotels manager, or nobody could manage accounts.
+    if (managesAllHotels(row) && row.active !== 0 && (!active || locationIds.length > 0)) {
+      const otherOwners = db
+        .prepare('SELECT * FROM managers WHERE active = 1 AND id != ?')
+        .all(row.id)
+        .filter(managesAllHotels).length;
+      if (otherOwners === 0) {
+        return res.status(400).json({ error: 'Keep at least one active manager who covers all hotels.' });
+      }
     }
 
     if (password) {
@@ -2078,7 +2169,7 @@ app.get('/api/access', requireManager, (req, res) => {
   if (!state) {
     return res.json({
       ready: false,
-      weekStart: normaliseWeek(req.query.week),
+      weekStart: normaliseWeek(req.query.week, null),
       cycles: [],
       staff: [],
       settings: getSettings(),
@@ -2087,7 +2178,7 @@ app.get('/api/access', requireManager, (req, res) => {
   ensureAccessRows(state);
   ensureCycles(state);
 
-  const weekStart = normaliseWeek(req.query.week);
+  const weekStart = normaliseWeek(req.query.week, state);
   const weekEnd = addDays(weekStart, 6);
   const plan = state.plans[weekStart];
   const assignments = plan?.assignments || [];

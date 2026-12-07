@@ -29,7 +29,6 @@ import {
   formatShortRange,
   formatTime,
   formatWeek,
-  startOfWeek,
   toISODate,
   toMin,
   weekDates,
@@ -228,7 +227,13 @@ export default function StaffApp({ token }: { token: string }) {
     [data, activeWeek],
   );
   const weekCounts = useMemo(
-    () => (data ? data.teamCounts.filter((count) => startOfWeek(count.date) === activeWeek) : []),
+    // Match by date range: the hotel's week may start on Sunday or Monday.
+    () =>
+      data
+        ? data.teamCounts.filter(
+            (count) => count.date >= activeWeek && count.date <= addDays(activeWeek, 6),
+          )
+        : [],
     [data, activeWeek],
   );
   const days = activeWeek ? weekDates(activeWeek) : [];

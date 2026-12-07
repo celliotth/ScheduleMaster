@@ -432,7 +432,9 @@ function chooseCandidate(
     if (existing.length > 0 && !rules.splitShift.enabled) continue;
     if (
       rules.maxConsecutiveDays.enabled &&
-      consecutiveDaysWith(ctx.pool, emp.id, need.date) > rules.maxConsecutiveDays.days
+      // Count the neighbouring weeks too: a run that started last week still counts.
+      consecutiveDaysWith([...ctx.pool, ...ctx.around], emp.id, need.date) >
+        rules.maxConsecutiveDays.days
     ) {
       continue;
     }
