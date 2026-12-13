@@ -222,9 +222,17 @@ export interface ShiftWindow {
 /** Week-specific labor saver windows, keyed by date and then template id. */
 export type WeekOverrides = Record<string, Record<string, ShiftWindow>>;
 
+export interface HotelPlanStatus {
+  status: PlanStatus;
+  publishedAt?: string;
+}
+
 export interface Plan {
   weekStart: string;
+  /** Overall status: 'published' only when every hotel's rota is published. */
   status: PlanStatus;
+  /** Each hotel can be published on its own. Missing hotels follow `status`. */
+  locationStatus?: Record<string, HotelPlanStatus>;
   assignments: Assignment[];
   generatedAt: string;
   publishedAt?: string;

@@ -22,9 +22,11 @@ import { api } from '../lib/api';
 import type { CycleInfo } from '../lib/accessTypes';
 import { assignableEmployees, hoursSummary, isOnVacation, type UncoveredGap } from '../lib/scheduler';
 import type { RuleIssue } from '../lib/rules';
+import { hotelStatus, isHotelPublished } from '../lib/publish';
 import LaborSaverPanel from './LaborSaverPanel';
 import HousekeepingPanel from './HousekeepingPanel';
 import {
+  addDays,
   decimalHours,
   formatTime,
   hoursLabel,
@@ -192,6 +194,8 @@ export default function ScheduleView({
 
   const dates = weekDates(weekStart);
   const visibleLocations = locations.filter((l) => filter === 'all' || l.id === filter);
+  // Each hotel can be published on its own: a hotel tab shows that hotel's status.
+  const viewStatus = filter === 'all' ? plan.status : hotelStatus(plan, filter);
   const summary = hoursSummary(state, weekStart, plan.assignments);
   const totalScheduled = plan.assignments.reduce((sum, a) => {
     const start = toMin(a.start);
@@ -475,6 +479,16 @@ export default function ScheduleView({
   function fillGapsOnly() {
     if (window.confirm('Fill only the open gaps? Existing shifts, including auto-assigned ones and any you have adjusted, stay as they are.')) {
       actions.fillGaps(weekStart);
+    }
+  }
+
+  function rebuildFromLastWeek() {
+    if (
+      window.confirm(
+        "Rebuild this week from last week's rota? Every shift in this week is replaced: last week's team is copied forward, then any open shifts are filled.",
+      )
+    ) {
+      actions.rebuildFromPreviousWeek(weekStart);
     }
   }
 
@@ -775,7 +789,7 @@ export default function ScheduleView({
           </p>
         </div>
         <div className="print-meta">
-          <span>{plan.status === 'published' ? t(lang, 'published') : t(lang, 'draft')}</span>
+          <span>{viewStatus === 'published' ? t(lang, 'published') : t(lang, 'draft')}</span>
           <span>
             {t(lang, 'printed')}{' '}
             {new Date().toLocaleDateString(lang === 'es' ? 'es-ES' : 'en-US')}
@@ -783,11 +797,11 @@ export default function ScheduleView({
         </div>
       </div>
 
-      {plan.status === 'published' && cycles.length > 0 && (
+      {visibleLocations.some((loc) => isHotelPublished(plan, loc.id)) && cycles.length > 0 && (
         <div className="print-qr-row">
           {visibleLocations.map((loc) => {
             const cycle = cycleFor(loc.id);
-            if (!cycle) return null;
+            if (!cycle || !isHotelPublished(plan, loc.id)) return null;
             return (
               <div className="print-qr-card" key={loc.id}>
                 <QRCodeSVG
@@ -817,7 +831,7 @@ export default function ScheduleView({
         <div>
           <h2>{t(lang, 'weeklyRota')}</h2>
           <p className="muted">
-            {plan.status === 'published' ? t(lang, 'publishedBlurb') : t(lang, 'draftBlurb')}
+            {viewStatus === 'published' ? t(lang, 'publishedBlurb') : t(lang, 'draftBlurb')}
           </p>
         </div>
         <div className="sheet-view-controls">
@@ -825,6 +839,15 @@ export default function ScheduleView({
             <span className="viewing-label">{t(lang, 'viewing')}</span>
             {viewName}
           </span>
+          {state.plans[addDays(weekStart, -7)] && (
+            <button
+              className="btn ghost auto-fill-week"
+              onClick={rebuildFromLastWeek}
+              title="Replace this week with a fresh rota seeded from last week's shifts"
+            >
+              Rebuild from last week
+            </button>
+          )}
           <button
             className="btn primary auto-fill-week"
             onClick={autoFillWeek}
@@ -989,7 +1012,7 @@ export default function ScheduleView({
           </button>
         </div>
       )}
-      {plan.status !== 'published' && gaps.length === 0 && ruleIssues.length === 0 && (
+      {viewStatus !== 'published' && gaps.length === 0 && ruleIssues.length === 0 && (
         <div className="banner info no-print">
           {t(lang, 'everythingCovered')}
         </div>
@@ -1191,7 +1214,7 @@ export default function ScheduleView({
         </div>
         <div className="sheet-status">
           <span>
-            {plan.status === 'published' ? t(lang, 'published') : t(lang, 'draft')}
+            {viewStatus === 'published' ? t(lang, 'published') : t(lang, 'draft')}
           </span>
           <span>
             {state.employees.length} {t(lang, 'people')}
